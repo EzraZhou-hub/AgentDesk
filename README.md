@@ -1,0 +1,122 @@
+# AgentDesk
+
+AgentDesk 是一款 Windows x64 桌面应用，在本机只读分析 Codex 会话日志。可以查看每天的 Token 用量、输入输出占比和模型分布，按项目、模型或会话查找用量来源，再打开事件核对文件、行号、基线和计数差值。
+
+![AgentDesk 用量概览，使用合成日志展示](docs/screenshots/overview.png)
+
+[深色模式预览](docs/screenshots/dark.png) · [使用说明](docs/trial/README.txt) · [试用任务](docs/trial/tasks.md) · [匿名反馈模板](docs/trial/feedback.md)
+
+## 安装试用版
+
+源码仓库不包含安装包。已有安装包时，请在装有 WebView2 的 Windows x64 电脑上核对 `AgentDesk-0.1.3-x64-Setup.exe` 的 SHA-256 与同目录的 `.sha256` 文件，然后双击确认安装。若已安装旧版 MSI，请先卸载旧版。安装包未签名，仅供内部试用。卸载时会移除桌面和开始菜单的快捷方式，保留 `%LOCALAPPDATA%\AgentDesk` 中的用户数据。
+
+## 从源码构建
+
+需要 Windows x64、MSVC C++ 工具链、Windows SDK、WebView2、Node.js 24、pnpm 和 Rust。构建安装包还需要 Python 3、MakeCab 和 .NET Framework 编译器。请在项目根目录运行以下命令。
+
+```powershell
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm desktop
+.\target\debug\agentdesk.exe
+```
+
+打包时运行以下命令。安装程序、MSI、校验文件和试用包会写入 `target/trial/`。
+
+```powershell
+pnpm build
+cargo build --release --locked -p agentdesk-probe --features desktop --bin agentdesk
+python scripts/build-msi.py
+python scripts/build-msi.py --verify
+```
+
+## 打开桌面开发版
+
+双击 `target\debug\agentdesk.exe`，默认自动加载当前用户的 Codex 会话，显示近 7 天统计。设置了 `CODEX_HOME` 时只查找该目录下的 `sessions`，否则查找 `%USERPROFILE%\.codex\sessions`。支持用户目录联接，不搜索其他磁盘或归档目录。缺少日志且没有可用缓存时，界面会提示并显示空状态。
+
+- 「选择日志目录」用于真实日志。程序只读扫描所选目录，未确认的初始用量进入待核对。
+- 在「数据源」可点击「自动识别 Codex」重新扫描，或关闭「启动时自动识别并读取本机 Codex 会话」。手动选择其他目录只对本次运行生效。
+- 运行 `.\target\debug\agentdesk.exe --no-scan` 可跳过启动扫描。桌面程序不内置演示数据，清空缓存后显示空状态。开发用的 `fixtures` 仅供测试和命令行复验使用。
+
+前端产物嵌入程序，启动后无需前端服务器。开发版默认在可执行文件旁的 `AgentDesk-data` 保存 WebView2 数据及 SQLite 缓存。开发时可传入已存在且与日志源分离的目录，例如 `.\target\debug\agentdesk.exe --data-dir .local/demo`。编译目录可能在清理构建时被删除，长期保留的缓存请放到独立目录。
+
+## 启用 SQLite 并验证重扫
+
+在项目根目录打开 PowerShell。首次使用请先按文末说明构建。数据目录必须存在且与来源互不重叠。以下命令仅使用合成样例。
+
+```powershell
+$exe = '.\target\debug\agentdesk-ledger.exe'
+New-Item -ItemType Directory -Force .local/demo | Out-Null
+$opts = @('--synthetic', '--data-dir', '.local/demo', 'fixtures/minimal')
+& $exe @opts --progress --text
+(& $exe @opts | ConvertFrom-Json).cache.counts
+& $exe @opts --cached --text
+& $exe @opts --rebuild --text
+```
+
+重扫应显示 `unchanged = 3`，确认总量仍为 **1,900**。Windows 控制台中按 Ctrl+C 可取消正在进行的扫描。未传 `--data-dir` 时不创建数据库。
+
+如需清空演示数据目录内**所有来源的统计缓存**，单独运行 `& $exe --data-dir .local/demo --clear-cache`。这会保留来源日志、配置、WebView2 文件和用于并发保护的空锁文件。
+
+## 查看七天用量与峰值来源
+
+以下命令分别查看合成样例的七天报告、峰值当天用量最高的会话和未知模型的用量。
+
+```powershell
+$exe = '.\target\debug\agentdesk-ledger.exe'
+& $exe --synthetic --text --day 2026-12-15 --days 7 fixtures/week
+& $exe --synthetic --text --day 2026-12-15 --project 'D:\work\demo' --session week-a fixtures/week
+& $exe --synthetic --text --unknown-model fixtures/week
+```
+
+七天确认 **562**，峰值日 **320**。其中 `week-a` 会话贡献 **180**，可追溯至 [a.jsonl](fixtures/week/a.jsonl) 第 7 行，基线在第 6 行。
+
+去掉 `--text` 可获取 JSON。项目、模型、会话用 `--project`、`--model`、`--session` 精确匹配，多个条件取交集。可用 `--unknown-project` 或 `--unknown-model` 单独查看未知分组。
+
+## 复算最小账本
+
+查看每条记录的实际入账量和判断规则。
+
+```powershell
+$r = .\target\debug\agentdesk-ledger.exe --synthetic fixtures/minimal | ConvertFrom-Json
+$r.confirmed
+$r.events | Format-Table session, line, baseline_line, status, rule, counted_total
+```
+
+预期确认 **1,900**，A 两次分别计入 1,200 和 700。B 缺基线，完整副本见 `$r.sources` 的 `duplicate_of`。查看 `$r.projects`、`$r.models` 和 `$r.sessions` 可按确认用量从高到低核对来源。
+
+```powershell
+cargo run --locked -- --synthetic --day 2026-12-15 fixtures/minimal
+cargo run --locked -- --synthetic fixtures/fork
+cargo run --locked -- fixtures/mixed
+```
+
+- 仅对本仓库合成样例使用 `--synthetic`。常规模式忽略测试基线，首次观测保留为待核对。
+- `--day today` 使用系统本地日期。`--days 7` 或 `--days 30` 以指定日期为最后一天，默认截至今天。省略两项时统计全部日期。可传多个目录，独立样例请分开复算。
+- 程序向终端输出本机路径、会话标识和统计数据，请勿直接分享完整报告。统计结果不代表费用或订阅额度。
+
+## 测试与验证
+
+`fixtures/` 中的 JSONL 均为合成测试样例，请勿将个人会话日志放入该目录。安装 Python Playwright 并构建桌面开发版后，可运行 `python scripts/check-desktop.py --auto` 和 `python scripts/check-desktop.py --scale-125` 验证界面、启动扫描和缩放。
+
+本机验证环境为 Windows x64、Rust 1.97 MSVC、VS 2022 C++ 工具链、Windows SDK 和 WebView2 Runtime。下列命令验证命令行和最小 WebView2 窗口。完整桌面端需先构建前端，见上文。以下临时目录设置仅影响当前 PowerShell 会话及其子进程。
+
+```powershell
+New-Item -ItemType Directory -Force target/tmp | Out-Null
+$env:TMP = $env:TEMP = (Resolve-Path target/tmp).Path
+cargo build --workspace --frozen
+cargo fmt --all -- --check
+cargo test --workspace --frozen
+cargo clippy --workspace --all-targets --frozen -- -D warnings
+.\scripts\check-webview.ps1
+```
+
+`--frozen` 使用已有依赖缓存和 Cargo.lock。新环境可先联网执行 `cargo fetch --locked --target x86_64-pc-windows-msvc`。只构建命令行可用 `cargo build --locked -p agentdesk-scanner`。独立统计库位于 `crates/ledger`，不依赖 SQLite。
+
+验证脚本先故意传入重叠目录，预期输出拒绝信息。随后隐藏窗口加载本地页面并自动关闭，脚本检查 `.local/probe-<随机标识>/data/webview` 下的 `Local State` 文件，保留本次目录供核对。手动查看窗口可以运行以下命令。
+
+```powershell
+New-Item -ItemType Directory -Force .local/manual | Out-Null
+.\target\debug\agentdesk-probe.exe --data-dir .local/manual --source fixtures/minimal
+```
+
+独立的 agentdesk-probe 验证程序只检查数据目录与来源路径的关系，不读取日志内容。数据目录和来源都必须已存在。

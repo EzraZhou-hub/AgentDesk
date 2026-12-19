@@ -1,0 +1,48 @@
+# Build products and generated Tauri schemas
+target/
+node_modules/
+dist/
+/src-tauri/gen/
+.pnpm-store/
+*.tsbuildinfo
+__pycache__/
+*.py[cod]
+
+# Local app data, scans, WebView2 profiles and test output
+/.local/
+AgentDesk-data/
+EBWebView/
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+scan.lock
+*.log
+*.jsonl
+!/fixtures/**/*.jsonl
+test-results/
+playwright-report/
+coverage/
+
+# Windows packages, binaries and checksums
+*.exe
+*.msi
+*.pdb
+*.exe.sha256
+*.msi.sha256
+AgentDesk-*.zip
+
+# Local settings and temporary files
+.env
+.env.*
+!.env.example
+.idea/
+.vscode/
+*.bak
+*.tmp
+*.lnk
+Thumbs.db
+Desktop.ini
+.DS_Store

@@ -1,0 +1,126 @@
+export type Totals = {
+  total: number;
+  input: number;
+  output: number;
+  cached_input: number | null;
+  reasoning_output: number | null;
+};
+export type Day = { day: string; usage: Totals; included: number; review: number };
+export type Group = { name: string | null; usage: Totals };
+export type Counts = {
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number | null;
+  reasoning_output_tokens: number | null;
+  total_tokens: number | null;
+};
+export type Row = {
+  file: string;
+  line: number;
+  timestamp: string | null;
+  session: string | null;
+  model: string | null;
+  project: string | null;
+  status: 'included' | 'excluded' | 'review';
+  rule: string;
+  counted_total: number | null;
+  baseline_line: number | null;
+  cumulative: Counts | null;
+  baseline: Counts | null;
+  last: Counts | null;
+  delta: Counts | null;
+  derived_total: number | null;
+};
+export type Source = {
+  file: string;
+  bytes: number;
+  duplicate_of: string | null;
+  shared_with: string | null;
+  shared_through_line: number | null;
+};
+export type Report = {
+  confirmed: Totals;
+  daily: Day[];
+  projects: Group[];
+  models: Group[];
+  sessions: Group[];
+  scanned_at: string;
+  synthetic: boolean;
+  included: number;
+  review: number;
+  undated: number;
+  excluded: number;
+  events: Row[];
+  sources: Source[];
+  duplicates: number;
+  roots: string[];
+};
+export type Result = {
+  report: Report;
+  files: number;
+  count: number;
+  trend: Day[];
+  today: string;
+  zone: string;
+  data: string;
+  cache: null | {
+    bindings: { selected: string; resolved: string }[];
+    status: string;
+    warning: string | null;
+    counts: { full: number; appended: number; unchanged: number; removed: number };
+  };
+};
+export type Section = 'overview' | 'events' | 'files';
+export type Dimension = 'project' | 'model' | 'session';
+export type Filters = Partial<Record<Dimension, string | null> & { day: string }>;
+export const labels = { project: '项目', model: '模型', session: '会话', day: '日期' };
+export const statuses = {
+  all: '全部',
+  included: '已纳入',
+  review: '待核对',
+  excluded: '已排除',
+  undated: '无日期',
+};
+export const rules: Record<string, string> = {
+  cumulative_delta: '相邻累计值之差',
+  missing_baseline: '缺少初始基线',
+  unknown_inheritance: '继承量未知',
+  overlapping_session: '同一会话记录分歧',
+  unchanged: '累计值未变',
+  last_conflict: '单次值与差值冲突',
+  total_mismatch: '分项与总量不符',
+  missing_time: '缺少有效时间',
+  ambiguous_interval: '时间或模型归属不明',
+  invalid_json: '损坏行',
+  unfinished_line: '末行未写完',
+  missing_info: '缺少用量信息',
+  unknown_format: '未知格式',
+  invalid_counts: '计数无效',
+  invalid_subset: '子项超过总项',
+  overflow: '计数溢出',
+  rollback: '累计回退',
+  untrusted_sequence: '累计序列已中断',
+  invalid_session: '会话标识无效',
+  invalid_baseline: '基线无效',
+  unverified_usage_record: '独立用量记录尚未验证',
+};
+export const num = (n?: number | null) => (n == null ? '—' : n.toLocaleString('en-US'));
+export const leaf = (s: string | null) => s?.split(/[\\/]/).filter(Boolean).pop() || s || '未知';
+export const path = (s: string) => s.replace(/^\\\\\?\\/, '');
+export const date = (d: Date) =>
+  [
+    d.getFullYear(),
+    String(d.getMonth() + 1).padStart(2, '0'),
+    String(d.getDate()).padStart(2, '0'),
+  ].join('-');
+export function dates(end: string, length: number) {
+  const d = new Date(end + 'T12:00:00');
+  d.setDate(d.getDate() - length + 1);
+  return Array.from({ length }, () => {
+    const day = date(d);
+    d.setDate(d.getDate() + 1);
+    return day;
+  });
+}
+export const selector = (s: string | null | undefined) =>
+  s === undefined ? 'any' : s === null ? 'unknown' : { exact: s };

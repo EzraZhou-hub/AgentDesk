@@ -1,0 +1,31 @@
+[package]
+name = "agentdesk-probe"
+version = "0.1.3"
+edition = "2024"
+publish = false
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+tauri = { version = "2", features = ["custom-protocol"] }
+agentdesk-ledger = {path="../crates/ledger",optional=true}
+agentdesk-scanner = {path="../crates/scanner",optional=true}
+chrono = {version="0.4",optional=true}
+serde = {version="1",features=["derive"],optional=true}
+serde_json = {version="1",optional=true}
+
+[target.'cfg(windows)'.dependencies]
+windows = { version="0.62", features=["Win32_System_Com","Win32_UI_Shell","Win32_Foundation","Win32_UI_WindowsAndMessaging"], optional=true }
+
+[features]
+desktop=["dep:windows","dep:serde","dep:serde_json","dep:chrono","dep:agentdesk-ledger","dep:agentdesk-scanner"]
+
+[[bin]]
+name="agentdesk"
+path="desktop/main.rs"
+required-features=["desktop"]
+
+[dev-dependencies]
+blake3 = "1.8"
+tempfile = "3"

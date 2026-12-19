@@ -1,0 +1,11 @@
+{
+  "productName": "AgentDesk",
+  "version": "0.1.3",
+  "identifier": "dev.agentdesk.probe",
+  "build": { "frontendDist": "probe" },
+  "app": {
+    "windows": [],
+    "security": { "csp": "default-src 'none'; style-src 'self'" }
+  },
+  "bundle": { "active": false }
+}

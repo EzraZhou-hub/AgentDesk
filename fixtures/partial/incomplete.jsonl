@@ -1,0 +1,4 @@
+{"type":"session_meta","timestamp":"2026-12-08T10:00:00+08:00","payload":{"id":"append","cwd":"D:\\work\\demo","agentdesk_fixture":{"baseline":{"input_tokens":0,"output_tokens":0,"cached_input_tokens":0,"reasoning_output_tokens":0,"total_tokens":0}}}}
+{"timestamp":"2026-12-08T10:00:00+08:00","type":"turn_context","payload":{"cwd":"D:\\work\\demo","model":"model-x"}}
+{"timestamp":"2026-12-08T10:00:00+08:00","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":40,"output_tokens":20,"cached_input_tokens":10,"reasoning_output_tokens":5,"total_tokens":60},"last_token_usage":{"input_tokens":40,"output_tokens":20,"cached_input_tokens":10,"reasoning_output_tokens":5,"total_tokens":60}}}}
+{"timestamp"

@@ -1,0 +1,25 @@
+AgentDesk 0.1.3 | Windows x64 | 内部试用 / Internal trial
+
+中文使用说明
+
+需要 Windows x64 和已安装的 Microsoft Edge WebView2 Runtime。安装包未签名，未捆绑运行时。离线机器请预先准备 Microsoft WebView2 Evergreen 独立安装程序 x64。使用 Get-FileHash 检查 Setup.exe 的 SHA256 与同目录校验文件一致。
+
+如已安装旧版 MSI，请先卸载。双击 AgentDesk-0.1.3-x64-Setup.exe 并确认安装。安装完成后，当前用户的桌面和开始菜单都会创建 AgentDesk 快捷方式。正常启动会自动只读扫描 CODEX_HOME 下的 sessions，未设置时使用当前用户的 .codex\sessions。显示近 7 天用量。点击事件可核对来源、行号和计数变化。
+
+如需跳过自动扫描，安装后按 Win + R，输入 "%LOCALAPPDATA%\Programs\AgentDesk\agentdesk.exe" --no-scan，跳过启动扫描。在「数据源」可关闭启动扫描、重新自动识别或手动选择其他日志目录。未找到日志且没有缓存时会显示空状态。缓存含本地路径、项目、模型和会话标识，请勿分享私人数据。
+
+默认程序目录为 %LOCALAPPDATA%\Programs\AgentDesk，数据目录为 %LOCALAPPDATA%\AgentDesk。要更换数据位置，先退出，创建独立的可写目录，然后复制开始菜单的快捷方式，在副本的目标路径结束引号后添加空格及 --data-dir "D:\AgentDeskData"。替换为实际目录，避免与日志目录重叠。以后使用该快捷方式。原数据保留在旧位置。
+
+外部目录的统计缓存可在「数据源」中清空。通过 Windows 设置中的应用列表卸载程序。卸载保留数据。退出程序后，如需清理浏览器数据，仅删除所用数据目录中确认由 AgentDesk 创建的 webview 子目录。这会重置外观偏好。切勿删除源日志或整个自定义目录。
+
+English guide
+
+Requires 64-bit Windows and Microsoft Edge WebView2 Runtime. This unsigned installer does not include the runtime. For offline systems, prepare the x64 Evergreen Standalone Installer in advance. Compare the Setup.exe SHA256 from Get-FileHash with the supplied checksum.
+
+Uninstall any earlier MSI version first. Double-click AgentDesk-0.1.3-x64-Setup.exe and confirm the per-user installation. Shortcuts appear on your desktop and Start menu. A normal launch automatically reads sessions under CODEX_HOME or, if unset, %USERPROFILE%\.codex\sessions. The overview shows the last seven days. Open an event to inspect its source, line and delta. The interface is in Chinese.
+
+To skip the initial scan, press Win + R and enter "%LOCALAPPDATA%\Programs\AgentDesk\agentdesk.exe" --no-scan to skip startup scanning. Under 数据源, disable scanning on startup, retry detection or choose another log directory. If logs and cache are unavailable, the dashboard stays empty. Scanning is read-only. Cache metadata includes paths, projects, models and session IDs. Keep it private.
+
+Program files are under %LOCALAPPDATA%\Programs\AgentDesk. Data defaults to %LOCALAPPDATA%\AgentDesk. To use a separate writable folder, quit, create the folder, copy the Start shortcut and append a space followed by --data-dir "D:\AgentDeskData" to the target. Substitute your own folder, separate from the log source. Launch via the copy. Existing data stays in its original location.
+
+Clear statistics from 数据源 after selecting an external source. Uninstall from Windows Settings. Data is retained. To reset WebView data and appearance, quit and remove only the webview subfolder created by AgentDesk inside the active data folder. Keep source logs and unrelated files intact.

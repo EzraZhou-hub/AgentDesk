@@ -1,0 +1,7 @@
+[workspace]
+members = ["crates/ledger", "crates/scanner", "src-tauri"]
+default-members = ["crates/ledger", "crates/scanner"]
+resolver = "3"
+
+[profile.dev]
+debug = 0
