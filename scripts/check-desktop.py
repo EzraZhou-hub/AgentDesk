@@ -136,6 +136,10 @@ try:
             print("codex-auto-ok")
         wait('[data-total="1088049"]')
         wait("canvas")
+        assert "思考强度 中、高" in page.locator(".modelList").inner_text()
+        click(".ranking .tabs button:nth-child(2)")
+        assert "思考强度 中、高" in page.locator(".ranking").inner_text()
+        click(".ranking .tabs button:first-child")
         cdp = page.context.new_cdp_session(page) if scale else None
 
         def resize(width, height):
@@ -195,12 +199,14 @@ try:
         page.wait_for_function("document.querySelector('.rankName').textContent.includes('atlas-')")
         click(".rankRow.item")
         wait(".eventRow.item")
+        assert "高（high）" in page.locator(".eventRow.item").first.inner_text()
         page.locator(".eventRow.item").first.focus()
         page.keyboard.press("Enter")
         wait("dialog[open]")
         page.wait_for_timeout(250)
         print(page.locator("dialog").inner_text()[:220])
         assert "atlas-01.jsonl" in page.locator("dialog").inner_text()
+        assert "高（high）" in page.locator("dialog").inner_text()
         page.screenshot(path=shots/"detail.png")
         page.keyboard.press("Escape")
         page.locator("dialog").wait_for(state="detached")

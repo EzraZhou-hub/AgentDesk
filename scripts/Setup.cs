@@ -21,7 +21,7 @@ internal static class Setup
         Application.EnableVisualStyles();
         if (!quiet && MessageBox.Show(
             "即将为当前用户安装 AgentDesk " + Application.ProductVersion +
-            "。\n\n安装程序会在桌面和开始菜单创建快捷方式。\n请先关闭正在运行的 AgentDesk。\n\n继续安装吗？",
+            "。\n\n安装程序会升级旧版，保留用户数据，并在桌面和开始菜单创建快捷方式。\n请先关闭正在运行的 AgentDesk。\n\n继续安装吗？",
             Title, MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK)
             return 1602;
 
@@ -49,6 +49,9 @@ internal static class Setup
                     MessageBox.Show(code == 0 ? "安装完成。可以从桌面或开始菜单打开 AgentDesk。" :
                         "安装完成。请重启 Windows 后打开 AgentDesk。", Title,
                         MessageBoxButtons.OK, MessageBoxIcon.Information);
+                else if (code == 1638)
+                    MessageBox.Show("Windows 检测到已安装的版本，无法覆盖安装（1638）。请使用版本号更高的安装包。",
+                        Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 else
                     MessageBox.Show("安装失败，Windows Installer 错误代码 " + code +
                         "。\n请关闭 AgentDesk，检查是否安装了更新版本后再试。",

@@ -141,11 +141,12 @@ pub fn write_report(out: &mut impl Write, report: &Report) -> io::Result<()> {
             .unwrap_or_else(|| "—".into());
         writeln!(
             out,
-            "{status}  {count}  {}  {}  会话 {}  模型 {}  项目 {}",
+            "{status}  {count}  {}  {}  会话 {}  模型 {}  思考强度 {}  项目 {}",
             reason(e.rule),
             name(e.timestamp.as_deref()),
             name(e.session.as_deref()),
             name(e.model.as_deref()),
+            name(e.reasoning_effort.as_deref()),
             name(e.project.as_deref())
         )?;
         write!(

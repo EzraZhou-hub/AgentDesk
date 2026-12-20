@@ -8,7 +8,7 @@ AgentDesk 是一款 Windows x64 桌面应用，在本机只读分析 Codex 会�
 
 ## 安装试用版
 
-源码仓库不包含安装包。已有安装包时，请在装有 WebView2 的 Windows x64 电脑上核对 `AgentDesk-0.1.3-x64-Setup.exe` 的 SHA-256 与同目录的 `.sha256` 文件，然后双击确认安装。若已安装旧版 MSI，请先卸载旧版。安装包未签名，仅供内部试用。卸载时会移除桌面和开始菜单的快捷方式，保留 `%LOCALAPPDATA%\AgentDesk` 中的用户数据。
+源码仓库不包含安装包。已有安装包时，请在装有 WebView2 的 Windows x64 电脑上双击 `AgentDesk-0.1.4-x64-Setup.exe` 并确认安装。升级前请关闭 AgentDesk，安装程序会替换旧版并保留用户数据。安装包未签名，仅供内部试用。卸载时会移除桌面和开始菜单的快捷方式，保留 `%LOCALAPPDATA%\AgentDesk` 中的用户数据。
 
 ## 从源码构建
 
@@ -20,7 +20,7 @@ pnpm desktop
 .\target\debug\agentdesk.exe
 ```
 
-打包时运行以下命令。安装程序、MSI、校验文件和试用包会写入 `target/trial/`。
+打包时运行以下命令。只在 `target/trial/` 输出 EXE 安装程序。Windows Installer 包作为内部资源嵌入 EXE，SHA-256 会打印到终端。
 
 ```powershell
 pnpm build
@@ -34,6 +34,7 @@ python scripts/build-msi.py --verify
 双击 `target\debug\agentdesk.exe`，默认自动加载当前用户的 Codex 会话，显示近 7 天统计。设置了 `CODEX_HOME` 时只查找该目录下的 `sessions`，否则查找 `%USERPROFILE%\.codex\sessions`。支持用户目录联接，不搜索其他磁盘或归档目录。缺少日志且没有可用缓存时，界面会提示并显示空状态。
 
 - 「选择日志目录」用于真实日志。程序只读扫描所选目录，未确认的初始用量进入待核对。
+- 「模型分布」和「用量排行 → 模型」列出筛选范围内已纳入用量的思考强度。打开「事件明细」可查看每轮的档位和日志原值，例如高（high）。未记录时显示“未知”，不会根据推理输出 Token 数推算。
 - 在「数据源」可点击「自动识别 Codex」重新扫描，或关闭「启动时自动识别并读取本机 Codex 会话」。手动选择其他目录只对本次运行生效。
 - 运行 `.\target\debug\agentdesk.exe --no-scan` 可跳过启动扫描。桌面程序不内置演示数据，清空缓存后显示空状态。开发用的 `fixtures` 仅供测试和命令行复验使用。
 

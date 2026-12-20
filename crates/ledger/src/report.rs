@@ -1,7 +1,7 @@
 use crate::{Event, Ledger, Source, Status, Usage};
 use chrono::NaiveDate;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::{io, path::PathBuf};
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -41,10 +41,12 @@ impl Totals {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct Group {
     pub name: Option<String>,
     pub usage: Totals,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub reasoning_efforts: BTreeSet<Option<String>>,
 }
 
 #[derive(Debug, Default, Serialize, serde::Deserialize, Clone)]
@@ -116,10 +118,13 @@ pub struct Report {
     pub events: Vec<Event>,
 }
 
-fn ranked(groups: BTreeMap<Option<String>, Totals>) -> Vec<Group> {
+fn ranked(groups: BTreeMap<&Option<String>, Group>) -> Vec<Group> {
     let mut groups: Vec<_> = groups
         .into_iter()
-        .map(|(name, usage)| Group { name, usage })
+        .map(|(name, group)| Group {
+            name: name.clone(),
+            ..group
+        })
         .collect();
     groups.sort_by_key(|g| std::cmp::Reverse(g.usage.total));
     groups
@@ -152,7 +157,7 @@ impl Ledger {
             ..Report::default()
         };
         let mut daily = BTreeMap::new();
-        let mut groups: [BTreeMap<Option<String>, Totals>; 3] = Default::default();
+        let mut groups: [BTreeMap<&Option<String>, Group>; 3] = Default::default();
         for e in self.events.iter().filter(|e| report.query.matches(e)) {
             report.events.push(e.clone());
             report.undated += usize::from(e.day.is_none());
@@ -185,9 +190,12 @@ impl Ledger {
                     day.included += 1;
                     report.included += 1;
                     report.confirmed.add(diff);
-                    for (map, name) in groups.iter_mut().zip([&e.project, &e.model, &e.session]) {
-                        map.entry(name.clone()).or_default().add(diff);
-                    }
+                    let [projects, models, sessions] = &mut groups;
+                    projects.entry(&e.project).or_default().usage.add(diff);
+                    sessions.entry(&e.session).or_default().usage.add(diff);
+                    let model = models.entry(&e.model).or_default();
+                    model.usage.add(diff);
+                    model.reasoning_efforts.insert(e.reasoning_effort.clone());
                 }
             }
         }

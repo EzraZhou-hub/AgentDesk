@@ -20,6 +20,7 @@ import {
   dates,
   labels,
   leaf,
+  modelEfforts,
   num,
   path,
   selector,
@@ -140,14 +141,17 @@ function Ranking({ report, pick }: { report: Report; pick: (k: Dimension, n: str
             className="rankRow item"
             key={JSON.stringify([dimension, g.name])}
             onClick={() => pick(dimension, g.name)}
-            title={g.name ?? '未知'}
+            title={dimension === 'model' ? (g.name ?? '未知') + ' · ' + modelEfforts(g) : g.name ?? '未知'}
           >
             <span className="rankName">
               <small>{String(i + 1).padStart(2, '0')}</small>
               <Icon
                 id={dimension === 'project' ? 'folder-fill' : dimension === 'model' ? 'sparkles' : 'doc-text'}
               />
-              <span>{dimension === 'project' ? leaf(g.name) : (g.name ?? '未知')}</span>
+              <span>
+                {dimension === 'project' ? leaf(g.name) : (g.name ?? '未知')}
+                {dimension === 'model' && <small>{modelEfforts(g)}</small>}
+              </span>
             </span>
             <span className="share">
               <span>
@@ -308,12 +312,7 @@ function App() {
     <div className="layout">
       <aside>
         <div className="brand">
-          <svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true">
-            <rect width="36" height="36" rx="11" fill="currentColor" />
-            <g fill="none" stroke="var(--logo-ink)" strokeWidth="4.5" strokeLinecap="round">
-              <path d="M10 23v-6m8 6V10m8 13V14" />
-            </g>
-          </svg>
+          <img src="/agentdesk.png" width="38" height="38" alt="" />
           <span>AgentDesk</span>
         </div>
         <nav aria-label="主导航">

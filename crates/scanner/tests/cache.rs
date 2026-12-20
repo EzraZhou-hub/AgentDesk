@@ -70,6 +70,28 @@ impl Case {
 }
 
 #[test]
+fn appended_counts_reuse_the_cached_turn_effort() {
+    let c = Case::new();
+    let input = String::from_utf8(fixture("minimal/a.jsonl"))
+        .unwrap()
+        .replace(
+            r#""model":"sample-1""#,
+            r#""model":"sample-1","effort":"medium""#,
+        );
+    let context: String = input.split_inclusive('\n').take(2).collect();
+    fs::write(c.file(), context).unwrap();
+    assert_eq!(c.verify().info.counts.full, 1);
+    fs::write(c.file(), &input).unwrap();
+    let out = c.verify();
+    assert_eq!(out.info.counts.appended, 1);
+    assert_eq!(
+        result(&out.ledger)["events"][1]["reasoning_effort"],
+        "medium"
+    );
+    assert_eq!(c.verify().info.counts.unchanged, 1);
+}
+
+#[test]
 fn prefix_reuse_append_partial_rewrite_truncate_delete_and_rebuild() {
     let c = Case::new();
     let old = fixture("append/old.jsonl");

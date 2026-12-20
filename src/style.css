@@ -111,7 +111,6 @@ aside {
   gap: 10px;
   padding-left: 12px;
 }
-.brand svg { color: var(--accent); }
 aside button, .sideBottom div {
   display: flex;
   justify-content: flex-start;
@@ -142,9 +141,9 @@ nav button[aria-current] {
   margin: 8px 0;
   min-height: 60px;
 }
-.sourceInfo small, .eventRow small, .modelList small { display: block; }
+.sourceInfo small, .eventRow small, .modelList small, .rankName > span small { display: block; }
 .sourceInfo span, .rankName > span, .modelList span, .eventRow > span,
-.eventRow small, .chips span, .connection {
+.eventRow small, .modelList small, .rankName > span small, .chips span, .connection {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -394,7 +393,9 @@ i {
   padding: 4px;
 }
 .modelList:has(> :nth-child(5)) > * { min-height: 41px; }
-.modelList:has(> :nth-child(5)) small { display: none; }
+.modelList b { text-align: right; }
+.modelList b small { font-weight: 400; }
+.modelList:has(> :nth-child(5)) b small { display: none; }
 .ranking { padding-bottom: 8px; }
 .search {
   font-size: 13px;
@@ -600,7 +601,7 @@ footer { margin: 16px 0 0; text-align: center; }
   .metric { padding-inline: 12px; }
   .notice { gap: 12px; }
   .rankName { gap: 6px; }
-  .rankName small { display: none; }
+  .rankName > small { display: none; }
   .eventRow { grid-template-columns: 100px 1.4fr 1fr 70px 90px 16px; }
 }
 @media (max-width: 900px), (min-width: 1001px) and (max-width: 1100px) {
@@ -609,7 +610,7 @@ footer { margin: 16px 0 0; text-align: center; }
   .donut { width: 110px; }
   .modelList { width: 100%; }
   .modelList button, .modelList > div, .modelList:has(> :nth-child(5)) > * { min-height: 36px; }
-  .modelList small { display: none; }
+  .modelList b small { display: none; }
   .modelBody:has(.modelList > :nth-child(4)) .donut { width: 84px; }
   .modelBody:has(.modelList > :nth-child(5)) { flex-direction: row; }
   .donut b { font-size: 18px; }

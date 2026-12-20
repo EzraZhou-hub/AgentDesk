@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { type Day, type Group, num } from './model';
+import { type Day, type Group, modelEfforts, num } from './model';
 
 interface Chart {
   setOption: (option: object) => void;
@@ -231,11 +231,11 @@ export function Models({ models, total, onPick }: {
               onBlur={() => setActive(undefined)}
               onMouseEnter={() => setActive(i)}
               onMouseLeave={() => setActive(undefined)}
-              title={(g.name ?? '未知') + ' · ' + num(g.usage.total)}
+              title={(g.name ?? '未知') + ' · ' + modelEfforts(g) + ' · ' + num(g.usage.total)}
             >
               <i style={{ background: 'var(--series-' + i + ')' }} />
-              <span>{g.name ?? '未知'}<small>{num(g.usage.total)}</small></span>
-              <b>{shares[i].toFixed(1)}%</b>
+              <span>{g.name ?? '未知'}<small>{modelEfforts(g)}</small></span>
+              <b>{shares[i].toFixed(1)}%<small>{num(g.usage.total)}</small></b>
             </button>
           ))}
           {models.length > 4 && (

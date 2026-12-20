@@ -1,4 +1,4 @@
-"""Build a per-user x64 MSI and a standalone Windows setup EXE."""
+"""Publish one Windows setup EXE with an embedded per-user installer."""
 import ctypes as c
 import hashlib
 import json
@@ -8,17 +8,16 @@ import subprocess
 import sys
 import tempfile
 import uuid
-import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = json.loads((ROOT / "src-tauri/desktop/tauri.conf.json").read_text())
 VERSION = CONFIG["version"]
+UPGRADE_CODE = "{B82CE202-896C-4313-A978-B37735A4C206}"
 NAME = f"AgentDesk-{VERSION}-x64"
 PAYLOAD = {
     "Program": ("agentdesk.exe", ROOT / "target/release/agentdesk.exe"),
     "Guide": ("README.txt", ROOT / "docs/trial/README.txt"),
-    "Notices": ("NOTICES.txt", ROOT / "target/trial/NOTICES.txt"),
 }
 msi = c.WinDLL("msi.dll")
 handle = c.c_uint
@@ -102,11 +101,20 @@ def build(tmp, package):
         call("MsiCloseHandle", summary)
         table("Property", "Property Value", "s72 l0", "Property", [
             ("ProductName", "AgentDesk"), ("ProductVersion", VERSION),
-            ("ProductCode", "{" + str(uuid.uuid5(uuid.NAMESPACE_URL, "dev.agentdesk.desktop/" + VERSION)).upper() + "}"),
-            ("UpgradeCode", "{B82CE202-896C-4313-A978-B37735A4C206}"),
+            # Distinct builds can share a display version. Keep the upgrade family stable.
+            ("ProductCode", "{" + str(uuid.uuid4()).upper() + "}"),
+            ("UpgradeCode", UPGRADE_CODE),
+            ("SecureCustomProperties", "OLDERAGENTDESK;NEWERAGENTDESK"),
             ("Manufacturer", "AgentDesk"), ("ProductLanguage", "1033"),
             ("INSTALLLEVEL", 1), ("ARPNOMODIFY", 1),
         ])
+        # Include the current version (512) so rebuilt installers replace the prior build.
+        # Strictly newer versions are detection-only (2).
+        table("Upgrade", "UpgradeCode VersionMin VersionMax Language Attributes Remove ActionProperty",
+              "s38 S20 S20 S255 i4 S255 s72", "UpgradeCode VersionMin VersionMax Language Attributes", [
+                  (UPGRADE_CODE, "", VERSION, "", 512, "", "OLDERAGENTDESK"),
+                  (UPGRADE_CODE, VERSION, "", "", 2, "", "NEWERAGENTDESK"),
+              ])
         table("Directory", "Directory Directory_Parent DefaultDir", "s72 S72 l255", "Directory", [
             ("TARGETDIR", "", "SourceDir"), ("LocalAppDataFolder", "TARGETDIR", "."),
             ("Programs", "LocalAppDataFolder", "Programs"),
@@ -142,8 +150,10 @@ def build(tmp, package):
         table("RemoveFile", "FileKey Component_ FileName DirProperty InstallMode", "s72 s72 L255 s72 i2",
               "FileKey", [("AppFolder", "App", "", "INSTALLDIR", 2)])
         actions = [
+            ("FindRelatedProducts", 25),
             ("LaunchConditions", 100), ("CostInitialize", 800), ("FileCost", 900), ("CostFinalize", 1000),
-            ("InstallValidate", 1400), ("InstallInitialize", 1500), ("ProcessComponents", 1600),
+            ("InstallValidate", 1400), ("InstallInitialize", 1500),
+            ("RemoveExistingProducts", 1510), ("ProcessComponents", 1600),
             ("UnpublishFeatures", 1800), ("RemoveRegistryValues", 2600), ("RemoveShortcuts", 3200),
             ("RemoveFiles", 3500), ("RemoveFolders", 3600), ("InstallFiles", 4000),
             ("CreateShortcuts", 4500), ("WriteRegistryValues", 5000), ("RegisterUser", 6000),
@@ -151,7 +161,8 @@ def build(tmp, package):
             ("InstallFinalize", 6600),
         ]
         table("LaunchCondition", "Condition Description", "s255 l255", "Condition",
-              [("Installed OR VersionNT64", "AgentDesk requires 64-bit Windows.")])
+              [("Installed OR VersionNT64", "AgentDesk requires 64-bit Windows."),
+               ("Installed OR NOT NEWERAGENTDESK", "A newer version of AgentDesk is already installed.")])
         table("InstallExecuteSequence", "Action Condition Sequence", "s72 S255 I2", "Action",
               [(action, "", seq) for action, seq in actions])
         view = handle()
@@ -250,42 +261,40 @@ def verify(package):
         call("MsiCloseHandle", db)
 
 
+def extract_package(setup, package):
+    # Read the named .NET resource without launching the installer.
+    script = """
+        $ErrorActionPreference = 'Stop'
+        $assembly = [Reflection.Assembly]::LoadFile($env:AGENTDESK_SETUP)
+        $resource = $assembly.GetManifestResourceStream('AgentDesk.msi')
+        $file = [IO.File]::Create($env:AGENTDESK_PAYLOAD)
+        try { $resource.CopyTo($file) } finally { $file.Dispose(); $resource.Dispose() }
+    """
+    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                   env=dict(os.environ, AGENTDESK_SETUP=str(setup), AGENTDESK_PAYLOAD=str(package)), check=True)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] not in ([], ["--verify"]):
+        sys.exit("usage: build-msi.py [--verify]")
     output = ROOT / "target/trial"
     output.mkdir(exist_ok=True)
-    dest = output / (NAME + ".msi")
     setup = output / (NAME + "-Setup.exe")
-    if sys.argv[1:] in (["--verify"], ["--kit"]):
-        verify(dest)
-        if hashlib.sha256(dest.read_bytes()).hexdigest() != dest.with_suffix(".msi.sha256").read_text().split()[0]:
-            raise ValueError("MSI checksum mismatch")
-        if dest.read_bytes() not in setup.read_bytes():
-            raise ValueError("Installer payload mismatch")
-        if hashlib.sha256(setup.read_bytes()).hexdigest() != setup.with_suffix(".exe.sha256").read_text().split()[0]:
-            raise ValueError("Setup checksum mismatch")
-        if sys.argv[1] == "--verify":
-            sys.exit(0)
-    elif sys.argv[1:]:
-        sys.exit("usage: build-msi.py [--verify | --kit]")
-    else:
-        PAYLOAD["Notices"][1].write_text(notices(), encoding="utf-8")
-        with tempfile.TemporaryDirectory(dir=output) as folder:
-            package = Path(folder) / dest.name
-            build(Path(folder), package)
+    with tempfile.TemporaryDirectory(dir=output) as folder:
+        tmp = Path(folder)
+        notice_path = tmp / "NOTICES.txt"
+        notice_path.write_text(notices(), encoding="utf-8")
+        PAYLOAD["Notices"] = (notice_path.name, notice_path)
+        package = tmp / "payload"
+        if sys.argv[1:]:
+            extract_package(setup, package)
             verify(package)
-            package.replace(dest)
-        checksum = hashlib.sha256(dest.read_bytes()).hexdigest()
-        dest.with_suffix(".msi.sha256").write_text(f"{checksum}  {dest.name}\n", encoding="ascii")
-        print(dest, checksum)
-        build_setup(dest, setup)
-        if dest.read_bytes() not in setup.read_bytes():
-            raise ValueError("Installer payload mismatch")
-        checksum = hashlib.sha256(setup.read_bytes()).hexdigest()
-        setup.with_suffix(".exe.sha256").write_text(f"{checksum}  {setup.name}\n", encoding="ascii")
-        print(setup, checksum)
-    kit = output / (NAME + "-trial.zip")
-    with zipfile.ZipFile(kit, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for item in [setup, setup.with_suffix(".exe.sha256"), ROOT / "docs/trial/README.txt",
-                     ROOT / "docs/trial/tasks.md", ROOT / "docs/trial/feedback.md"]:
-            archive.write(item, item.name)
-    print(kit)
+        else:
+            build(tmp, package)
+            verify(package)
+            candidate = tmp / setup.name
+            build_setup(package, candidate)
+            if package.read_bytes() not in candidate.read_bytes():
+                raise ValueError("Installer payload mismatch")
+            candidate.replace(setup)
+    print(setup, hashlib.sha256(setup.read_bytes()).hexdigest())

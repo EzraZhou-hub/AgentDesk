@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import { Icon } from './Charts';
-import { type Report, type Row, type Counts, leaf, num, path, rules, statuses } from './model';
+import { type Report, type Row, type Counts, effortLabel, leaf, num, path, rules, statuses } from './model';
 
 export function Modal({
   title,
@@ -58,6 +58,7 @@ export function Evidence({ e, close }: { e: Row; close: () => void }) {
           ['时间', e.timestamp?.replace('T', ' ')],
           ['项目', e.project],
           ['模型', e.model],
+          ['思考强度', effortLabel(e.reasoning_effort, true)],
           ['会话', e.session],
           ['来源', path(e.file) + ' · 第 ' + e.line + ' 行'],
           ['基线', e.baseline_line ? '第 ' + e.baseline_line + ' 行' : e.baseline ? '样例声明' : '未知'],
@@ -132,7 +133,7 @@ export function Events({
           <div className="eventRow tableHead">
             <span>本地时间</span>
             <span>会话 / 项目</span>
-            <span>模型</span>
+            <span>模型 / 思考强度</span>
             <span>状态</span>
             <span>计入用量</span>
           </div>
@@ -143,7 +144,10 @@ export function Events({
                 {e.session ?? '未知'}
                 <small>{leaf(e.project)}</small>
               </span>
-              <span>{e.model ?? '未知'}</span>
+              <span title={e.model ?? '未知'}>
+                {e.model ?? '未知'}
+                <small>{effortLabel(e.reasoning_effort, true)}</small>
+              </span>
               <span className={e.status}>{statuses[e.status]}</span>
               <b>{num(e.counted_total)}</b>
               <Icon id="chevron-right" />

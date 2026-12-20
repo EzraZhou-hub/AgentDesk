@@ -15,6 +15,8 @@ pub struct Log {
     lines: usize,
     project: Option<String>,
     model: Option<String>,
+    turn_id: Option<String>,
+    reasoning_effort: Option<String>,
     pub(crate) path: PathBuf,
     pub(crate) digest: String,
     pub(crate) bytes: u64,
@@ -58,6 +60,7 @@ pub(crate) struct Observation {
     pub(crate) time: Option<DateTime<Local>>,
     pub(crate) project: Option<String>,
     pub(crate) model: Option<String>,
+    pub(crate) reasoning_effort: Option<String>,
     pub(crate) cumulative: Option<Usage>,
     pub(crate) last: Option<Usage>,
     pub(crate) issue: Option<Issue>,
@@ -68,6 +71,10 @@ fn label(value: &Value) -> Option<String> {
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned)
+}
+
+fn reasoning_effort(payload: &Value) -> Option<String> {
+    label(&payload["effort"]).or_else(|| label(&payload["reasoning_effort"]))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -199,6 +206,8 @@ impl Log {
                             || (!p["forked_from_id"].is_null() && log.parent.is_none());
                         project = label(&p["cwd"]);
                         model = None;
+                        log.turn_id = None;
+                        log.reasoning_effort = None;
                         if synthetic {
                             log.baseline =
                                 serde_json::from_value(p["agentdesk_fixture"]["baseline"].clone())
@@ -209,6 +218,10 @@ impl Log {
                     Some("turn_context") => {
                         project = label(&p["cwd"]);
                         model = label(&p["model"]);
+                        log.turn_id = label(&p["turn_id"]);
+                        log.reasoning_effort = reasoning_effort(p).or_else(|| {
+                            label(&p["collaboration_mode"]["settings"]["reasoning_effort"])
+                        });
                         continue;
                     }
                     Some("event_msg") if p["type"].as_str().is_some_and(|t| t != "token_count") => {
@@ -234,6 +247,7 @@ impl Log {
                 time: None,
                 project: project.clone(),
                 model: model.clone(),
+                reasoning_effort: log.reasoning_effort.clone(),
                 cumulative: None,
                 last: None,
                 issue: None,
@@ -268,6 +282,17 @@ impl Log {
                             serde_json::from_value(p["thread_token_usage"].clone()).ok();
                         obs.last = serde_json::from_value(p["usage"].clone()).ok();
                         obs.model = label(&p["model"]);
+                        // A response can belong to a different model or turn.
+                        let same_turn = log
+                            .turn_id
+                            .as_deref()
+                            .zip(p["turn_id"].as_str())
+                            .is_none_or(|(a, b)| a == b);
+                        if let Some(effort) = reasoning_effort(p) {
+                            obs.reasoning_effort = Some(effort);
+                        } else if !same_turn || obs.model != model || model.is_none() {
+                            obs.reasoning_effort = None;
+                        }
                         obs.issue = Some(Issue::UnverifiedUsageRecord);
                     }
                     _ => obs.issue = Some(Issue::UnknownFormat),
@@ -278,6 +303,8 @@ impl Log {
             if matches!(obs.issue, Some(Issue::InvalidJson | Issue::UnknownFormat)) {
                 project = None;
                 model = None;
+                log.turn_id = None;
+                log.reasoning_effort = None;
             }
             log.observations.push(obs);
         }

@@ -6,7 +6,29 @@ export type Totals = {
   reasoning_output: number | null;
 };
 export type Day = { day: string; usage: Totals; included: number; review: number };
-export type Group = { name: string | null; usage: Totals };
+export type Group = { name: string | null; usage: Totals; reasoning_efforts?: (string | null)[] };
+
+const efforts = new Map([
+  ['none', '关闭'], ['minimal', '最低'], ['low', '低'],
+  ['medium', '中'], ['high', '高'], ['xhigh', '超高'],
+]);
+const effortOrder = [...efforts.keys()];
+
+function effortRank(value: string | null) {
+  return value && efforts.has(value) ? effortOrder.indexOf(value) : effortOrder.length;
+}
+
+export function effortLabel(value: string | null, detailed = false) {
+  if (!value) return '未知';
+  const label = efforts.get(value);
+  return label && detailed ? `${label}（${value}）` : label ?? value;
+}
+
+export function modelEfforts(group: Group) {
+  const levels = [...(group.reasoning_efforts ?? [null])].sort((a, b) => effortRank(a) - effortRank(b));
+  return '思考强度 ' + levels.map((v) => effortLabel(v)).join('、');
+}
+
 export type Counts = {
   input_tokens: number;
   output_tokens: number;
@@ -20,6 +42,7 @@ export type Row = {
   timestamp: string | null;
   session: string | null;
   model: string | null;
+  reasoning_effort: string | null;
   project: string | null;
   status: 'included' | 'excluded' | 'review';
   rule: string;

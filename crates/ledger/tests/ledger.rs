@@ -1,4 +1,4 @@
-use agentdesk_ledger::{Options, Report, Status, Totals, scan};
+use agentdesk_ledger::{Ledger, Log, Options, Query, Report, Status, Totals, scan};
 use std::path::PathBuf;
 
 fn fixture(name: &str) -> PathBuf {
@@ -50,6 +50,51 @@ fn minimal_matches_hand_ledger_and_preserves_evidence() {
     assert_eq!(report.sessions[0].name.as_deref(), Some("A"));
     assert_eq!(report.projects[0].usage, report.confirmed);
     assert_eq!(report.models[0].usage, report.confirmed);
+}
+
+#[test]
+fn effort_tracks_turns_without_splitting_models_or_changing_usage() {
+    let lines = r#"{"type":"session_meta","payload":{"id":"s"}}
+{"type":"turn_context","payload":{"turn_id":"a","model":"m","effort":"high","collaboration_mode":{"settings":{"reasoning_effort":"low"}}}}
+{"type":"token_usage_record","payload":{"turn_id":"a","model":"m"}}
+{"type":"token_usage_record","payload":{"turn_id":"b","model":"m"}}
+{"type":"token_usage_record","payload":{"turn_id":"a","model":"other"}}
+{"type":"token_usage_record","payload":{"model":"other","reasoning_effort":"low"}}
+{"timestamp":"2026-12-15T02:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":0,"output_tokens":0}}}}
+{"timestamp":"2026-12-15T02:01:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"output_tokens":1}}}}
+{"type":"turn_context","payload":{"model":"m","collaboration_mode":{"settings":{"reasoning_effort":"xhigh"}}}}
+{"timestamp":"2026-12-15T02:02:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":20,"output_tokens":2}}}}
+{"type":"turn_context","payload":{"model":"m","effort":" "}}
+{"timestamp":"2026-12-15T02:03:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":30,"output_tokens":3}}}}
+"#;
+    let log = Log::sample("turns.jsonl".into(), lines.as_bytes()).unwrap();
+    let report = Ledger::from_logs(vec![], vec![log], true, String::new())
+        .query(Query::default())
+        .unwrap();
+    let efforts: Vec<_> = report
+        .events
+        .iter()
+        .map(|e| e.reasoning_effort.as_deref())
+        .collect();
+    assert_eq!(
+        efforts,
+        [
+            Some("high"),
+            None,
+            None,
+            Some("low"),
+            Some("high"),
+            Some("high"),
+            Some("xhigh"),
+            None
+        ]
+    );
+    assert_eq!(report.confirmed.total, 33);
+    assert_eq!(report.models.len(), 1);
+    assert_eq!(
+        report.models[0].reasoning_efforts,
+        [Some("high".into()), Some("xhigh".into()), None].into()
+    );
 }
 
 #[test]
