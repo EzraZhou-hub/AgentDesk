@@ -10,7 +10,9 @@ pub(crate) fn reconcile(logs: &mut [Log]) -> Vec<Source> {
     let mut sessions: HashMap<String, Vec<usize>> = HashMap::new();
     let mut sources = Vec::with_capacity(logs.len());
     for (index, log) in logs.iter_mut().enumerate() {
-        let key = (log.bytes, log.digest.clone());
+        // The readable part of a damaged archive never proves a complete copy.
+        let unique = log.damaged().then_some(index);
+        let key = (log.bytes, log.digest.clone(), unique);
         let duplicate_of = seen.get(&key).cloned();
         if duplicate_of.is_some() {
             log.observations.clear();
@@ -33,12 +35,14 @@ pub(crate) fn reconcile(logs: &mut [Log]) -> Vec<Source> {
     }
 
     for indices in sessions.values().filter(|group| group.len() > 1) {
-        // An incomplete final line is not a conflicting observation. Return it
+        // Where a file breaks off is not a conflicting observation. Return it
         // to its own file for review after comparing completed records.
         let mut pending = Vec::new();
         for &i in indices {
             let observations = &mut logs[i].observations;
-            if let Some(tail) = observations.pop_if(|o| o.issue == Some(Issue::UnfinishedLine)) {
+            if let Some(tail) = observations
+                .pop_if(|o| matches!(o.issue, Some(Issue::UnfinishedLine | Issue::DamagedArchive)))
+            {
                 pending.push((i, tail));
             }
         }

@@ -1,4 +1,4 @@
-use crate::{Event, Ledger, Source, Status, Usage};
+use crate::{Event, Ledger, Source, Status, Usage, input::Issue};
 use chrono::NaiveDate;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -111,6 +111,8 @@ pub struct Report {
     pub undated: usize,
     pub excluded: usize,
     pub duplicates: usize,
+    /// Archives that could not be decoded to the end, whatever the filters.
+    pub damaged: usize,
     pub projects: Vec<Group>,
     pub models: Vec<Group>,
     pub sessions: Vec<Group>,
@@ -151,6 +153,11 @@ impl Ledger {
                 .sources
                 .iter()
                 .filter(|s| s.duplicate_of.is_some())
+                .count(),
+            damaged: self
+                .events
+                .iter()
+                .filter(|e| e.rule == Issue::DamagedArchive.code())
                 .count(),
             day: query.start.filter(|d| Some(*d) == query.end),
             query,

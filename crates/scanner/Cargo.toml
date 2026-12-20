@@ -23,3 +23,4 @@ windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 [dev-dependencies]
 blake3 = "1.8"
 tempfile = "3"
+zstd = { version = "0.14", default-features = false }

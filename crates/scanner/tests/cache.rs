@@ -24,6 +24,23 @@ fn fixture(name: &str) -> Vec<u8> {
     .unwrap()
 }
 
+/// Same settings as Codex: level 3, one frame and no checksum.
+fn pack(bytes: &[u8]) -> Vec<u8> {
+    zstd::encode_all(bytes, 3).unwrap()
+}
+
+/// The first `keep` bytes stay readable. The block after them is cut in half.
+fn cut(bytes: &[u8], keep: usize) -> Vec<u8> {
+    let mut encoder = zstd::Encoder::new(Vec::new(), 3).unwrap();
+    encoder.write_all(&bytes[..keep]).unwrap();
+    encoder.flush().unwrap();
+    let mark = encoder.get_ref().len();
+    encoder.write_all(&bytes[keep..]).unwrap();
+    let mut packed = encoder.finish().unwrap();
+    packed.truncate(mark + (packed.len() - mark) / 2);
+    packed
+}
+
 fn result(ledger: &Ledger) -> serde_json::Value {
     let mut value = serde_json::to_value(ledger.query(Query::default()).unwrap()).unwrap();
     value.as_object_mut().unwrap().remove("scanned_at");
@@ -45,6 +62,9 @@ impl Case {
     }
     fn file(&self) -> PathBuf {
         self.root.join("a.jsonl")
+    }
+    fn archive(&self) -> PathBuf {
+        self.root.join("a.jsonl.zst")
     }
     fn db(&self) -> PathBuf {
         self.data.join("data/usage.sqlite3")
@@ -256,6 +276,7 @@ fn cache_has_no_conversation_or_tool_text_and_clear_preserves_other_files() {
     let c = Case::new();
     let original = fixture("mixed/stream.jsonl");
     fs::write(c.file(), &original).unwrap();
+    fs::write(c.root.join("b.jsonl.zst"), pack(&original)).unwrap();
     let prefs = c.data.join("settings.json");
     fs::write(&prefs, b"keep").unwrap();
     let first = c.verify();
@@ -374,4 +395,122 @@ fn cli_reports_progress_offline_status_and_cache_lifecycle() {
         .unwrap();
     assert!(cleared.status.success());
     assert!(!c.db().exists());
+}
+
+#[test]
+fn archives_are_reused_until_their_bytes_change() {
+    let c = Case::new();
+    let packed = pack(&fixture("append/middle.jsonl"));
+    fs::write(c.archive(), &packed).unwrap();
+    let first = c.verify();
+    assert_eq!(first.info.counts.full, 1);
+    assert_eq!(result(&first.ledger)["confirmed"]["total"], 160);
+    assert_eq!(c.verify().info.counts.unchanged, 1);
+    // Nothing is unpacked next to the source.
+    assert_eq!(fs::read(c.archive()).unwrap(), packed);
+    assert_eq!(fs::read_dir(&c.root).unwrap().count(), 1);
+    fs::write(c.archive(), pack(&fixture("append/current.jsonl"))).unwrap();
+    let changed = c.verify();
+    assert_eq!(changed.info.counts.full, 1);
+    assert_eq!(result(&changed.ledger)["confirmed"]["total"], 202);
+}
+
+#[test]
+fn compressing_and_restoring_a_log_neither_loses_nor_doubles_usage() {
+    let c = Case::new();
+    let check = |total: u64, removed: usize| {
+        let out = c.verify();
+        let report = result(&out.ledger);
+        assert_eq!(report["confirmed"]["total"], total);
+        assert_eq!(report["sources"].as_array().unwrap().len(), 1);
+        assert_eq!(out.info.counts.removed, removed);
+    };
+    let idle = fixture("append/middle.jsonl");
+    fs::write(c.file(), &idle).unwrap();
+    check(160, 0);
+    // Codex publishes the archive before it deletes the plain log.
+    fs::write(c.archive(), pack(&idle)).unwrap();
+    check(160, 0);
+    fs::remove_file(c.file()).unwrap();
+    check(160, 1);
+    // Resuming restores the plain log, deletes the archive and then appends.
+    fs::write(c.file(), &idle).unwrap();
+    check(160, 1);
+    fs::remove_file(c.archive()).unwrap();
+    fs::write(c.file(), fixture("append/current.jsonl")).unwrap();
+    check(202, 0);
+}
+
+#[test]
+fn damaged_archives_are_flagged_without_failing_the_scan() {
+    let c = Case::new();
+    fs::write(c.file(), fixture("append/current.jsonl")).unwrap();
+    let packed = pack(&fixture("minimal/a.jsonl"));
+    let mut altered = packed.clone();
+    altered[packed.len() / 2..].fill(0xff);
+    let path = |name: &str| c.root.join(format!("{name}.jsonl.zst"));
+    fs::write(path("altered"), altered).unwrap();
+    fs::write(path("empty"), b"").unwrap();
+    fs::write(path("foreign"), b"not an archive").unwrap();
+    fs::write(path("short"), &packed[..packed.len() / 2]).unwrap();
+    for unchanged in [0, 5] {
+        let out = c.verify();
+        assert_eq!(out.info.counts.unchanged, unchanged);
+        let report = result(&out.ledger);
+        assert_eq!(report["confirmed"]["total"], 202);
+        assert_eq!(report["damaged"], 4);
+        assert_eq!(report["duplicates"], 0);
+        let flagged = report["events"].as_array().unwrap().iter();
+        assert_eq!(
+            flagged.filter(|e| e["rule"] == "damaged_archive").count(),
+            4
+        );
+    }
+    for name in ["altered", "empty", "foreign"] {
+        fs::remove_file(path(name)).unwrap();
+    }
+    fs::write(path("short"), packed).unwrap();
+    let repaired = result(&c.verify().ledger);
+    assert_eq!(repaired["confirmed"]["total"], 2102);
+    assert_eq!(repaired["damaged"], 0);
+}
+
+#[test]
+fn damaged_copy_does_not_dispute_the_intact_log() {
+    let c = Case::new();
+    let full = fixture("append/current.jsonl");
+    fs::write(c.file(), &full).unwrap();
+    // The cut falls inside the last line, after two readable counts.
+    fs::write(c.root.join("b.jsonl.zst"), cut(&full, full.len() - 40)).unwrap();
+    let report = result(&c.verify().ledger);
+    assert_eq!(report["confirmed"]["total"], 202);
+    assert_eq!(report["review"], 1);
+    let lost = &report["events"][3];
+    assert_eq!(lost["rule"], "damaged_archive");
+    assert_eq!(lost["line"], 6);
+}
+
+#[test]
+fn a_log_compressed_or_restored_during_the_scan_is_still_counted() {
+    let c = Case::new();
+    let log = fixture("append/current.jsonl");
+    let scan = |from: &Path, to: &Path, bytes: &[u8]| {
+        let out = c
+            .request(Mode::Refresh)
+            .run(&Cancel::default(), |p| {
+                if matches!(p, Progress::Reading { completed: 0, .. }) {
+                    fs::write(to, bytes).unwrap();
+                    fs::remove_file(from).unwrap();
+                }
+            })
+            .unwrap();
+        assert_eq!(out.info.status, "fresh");
+        let report = result(&out.ledger);
+        assert_eq!(report["confirmed"]["total"], 202);
+        assert_eq!(report["sources"].as_array().unwrap().len(), 1);
+        assert_eq!(report, result(&c.verify().ledger));
+    };
+    fs::write(c.file(), &log).unwrap();
+    scan(&c.file(), &c.archive(), &pack(&log));
+    scan(&c.archive(), &c.file(), &log);
 }

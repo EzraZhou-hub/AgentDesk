@@ -318,3 +318,24 @@ fn cli_restarts_and_source_order_do_not_change_the_report_or_logs() {
     assert_eq!(a["confirmed"]["total"], 2120);
     assert_eq!(snapshot(), before);
 }
+
+#[test]
+fn cli_points_out_damaged_archives_and_still_reports() {
+    let run = |format: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_agentdesk-ledger"))
+            .arg("--synthetic")
+            .args(format)
+            .arg(fixture("compressed"))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let warning = String::from_utf8(output.stderr).unwrap();
+        assert!(warning.contains("1 份压缩日志损坏或不完整"), "{warning}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let text = run(&["--text"]);
+    assert!(text.contains("确认用量  380"));
+    assert!(text.contains("压缩包损坏或不完整"));
+    let report: serde_json::Value = serde_json::from_str(&run(&[])).unwrap();
+    assert_eq!(report["damaged"], 1);
+}

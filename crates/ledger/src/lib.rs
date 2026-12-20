@@ -5,7 +5,7 @@ mod report;
 
 use chrono::{Local, NaiveDate};
 use input::{Issue, Observation};
-pub use input::{Log, ReadMode, discover};
+pub use input::{Log, ReadMode, counterpart, discover};
 pub use report::{Day, Filter, Group, Query, Report, Totals};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -194,8 +194,8 @@ fn account(log: &Log, block: Option<&'static str>, events: &mut Vec<Event>) -> O
             events.push(event);
             continue;
         }
-        if obs.issue == Some(Issue::OverlappingSession) {
-            event.rule = "overlapping_session";
+        if let Some(issue @ (Issue::OverlappingSession | Issue::DamagedArchive)) = obs.issue {
+            event.rule = issue.code();
             base = None;
         } else if let Some(rule) = frozen.or(obs.issue.map(Issue::code)) {
             event.rule = rule;

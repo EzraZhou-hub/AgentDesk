@@ -1,7 +1,7 @@
 //! Local scan coordination and persistence. The ledger itself has no database dependency.
 mod storage;
 
-use agentdesk_ledger::{Ledger, Log, ReadMode, discover};
+use agentdesk_ledger::{Ledger, Log, ReadMode, counterpart, discover};
 use anyhow::{Context, Result, ensure};
 use chrono::Local;
 use rusqlite::{Connection, TransactionBehavior, params};
@@ -241,19 +241,18 @@ impl Request {
         let mut logs = Vec::with_capacity(total);
         // A transaction is the staging batch. Even deletion stays invisible until commit.
         tx.execute_batch("CREATE TEMP TABLE seen(path TEXT PRIMARY KEY)")?;
-        for path in paths {
-            cancel.check()?;
+        let read = |path: &Path| -> Result<(String, Log, ReadMode)> {
             let key = path.to_str().context("来源路径编码无效")?;
-            let (file, id) = open_source(&path, &roots).context(SourceError)?;
+            let (file, id) = open_source(path, &roots).context(SourceError)?;
             let old = if reuse {
                 storage::cached(&tx, scope, key, &id)?
             } else {
                 None
             };
             let before = file.metadata().context(SourceError)?;
-            let (log, mode) = Log::read(path.clone(), file, self.synthetic, old, || cancel.check())
+            let (log, mode) = Log::read(path.into(), file, self.synthetic, old, || cancel.check())
                 .context(SourceError)?;
-            let (after, current_id) = open_source(&path, &roots).context(SourceError)?;
+            let (after, current_id) = open_source(path, &roots).context(SourceError)?;
             let after = after.metadata().context(SourceError)?;
             if id != current_id
                 || before.len() != after.len()
@@ -261,6 +260,19 @@ impl Request {
             {
                 return Err(SourceError.into());
             }
+            Ok((id, log, mode))
+        };
+        for path in paths {
+            cancel.check()?;
+            let mut source = read(&path);
+            // Codex can compress or restore a session after it was discovered.
+            if source.is_err()
+                && let Some(other) = swapped(&path)
+            {
+                source = read(&other);
+            }
+            let (id, log, mode) = source?;
+            let key = log.path().to_str().context("来源路径编码无效")?;
             match mode {
                 ReadMode::Full => counts.full += 1,
                 ReadMode::Appended => counts.appended += 1,
@@ -307,6 +319,12 @@ impl Request {
             },
         })
     }
+}
+
+/// The other form of a log, once it has taken the place of `path`.
+fn swapped(path: &Path) -> Option<PathBuf> {
+    let other = counterpart(path);
+    (!path.exists() && other.exists()).then_some(other)
 }
 
 fn open_source(path: &Path, roots: &[PathBuf]) -> io::Result<(File, String)> {

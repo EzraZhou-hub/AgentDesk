@@ -53,6 +53,7 @@ fn reason(rule: &str) -> &str {
         "invalid_session" => "会话标识缺失或冲突",
         "invalid_baseline" => "基线无效",
         "unverified_usage_record" => "独立用量记录尚未验证",
+        "damaged_archive" => "压缩包损坏或不完整",
         other => other,
     }
 }

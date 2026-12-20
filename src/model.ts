@@ -76,6 +76,7 @@ export type Report = {
   events: Row[];
   sources: Source[];
   duplicates: number;
+  damaged: number;
   roots: string[];
 };
 export type Result = {
@@ -126,6 +127,7 @@ export const rules: Record<string, string> = {
   invalid_session: '会话标识无效',
   invalid_baseline: '基线无效',
   unverified_usage_record: '独立用量记录尚未验证',
+  damaged_archive: '压缩包损坏或不完整',
 };
 export const num = (n?: number | null) => (n == null ? '—' : n.toLocaleString('en-US'));
 export const leaf = (s: string | null) => s?.split(/[\\/]/).filter(Boolean).pop() || s || '未知';

@@ -21,7 +21,9 @@ EBWebView/
 scan.lock
 *.log
 *.jsonl
+*.jsonl.zst
 !/fixtures/**/*.jsonl
+!/fixtures/**/*.jsonl.zst
 test-results/
 playwright-report/
 coverage/

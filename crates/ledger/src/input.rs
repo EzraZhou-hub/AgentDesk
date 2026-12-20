@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 /// Normalized file snapshot. Contains no raw line bytes or conversation data.
@@ -17,6 +17,8 @@ pub struct Log {
     model: Option<String>,
     turn_id: Option<String>,
     reasoning_effort: Option<String>,
+    /// Digest of the archive file. Everything else describes its decoded rows.
+    archive: Option<String>,
     pub(crate) path: PathBuf,
     pub(crate) digest: String,
     pub(crate) bytes: u64,
@@ -36,6 +38,7 @@ pub(crate) enum Issue {
     InvalidCounts,
     UnverifiedUsageRecord,
     OverlappingSession,
+    DamagedArchive,
 }
 
 impl Issue {
@@ -48,6 +51,7 @@ impl Issue {
             Self::InvalidCounts => "invalid_counts",
             Self::UnverifiedUsageRecord => "unverified_usage_record",
             Self::OverlappingSession => "overlapping_session",
+            Self::DamagedArchive => "damaged_archive",
         }
     }
 }
@@ -77,6 +81,13 @@ fn reasoning_effort(payload: &Value) -> Option<String> {
     label(&payload["effort"]).or_else(|| label(&payload["reasoning_effort"]))
 }
 
+/// Only complaints from the decoder count. A failed disk read or allocation
+/// says nothing about the archive and must not be remembered as damage.
+fn is_damage(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::UnexpectedEof
+        || err.get_ref().is_some_and(|e| e.is::<zstd::Error>())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReadMode {
     Full,
@@ -102,7 +113,7 @@ fn hash_bytes(
 }
 
 impl Log {
-    pub fn path(&self) -> &std::path::Path {
+    pub fn path(&self) -> &Path {
         &self.path
     }
     pub fn bytes(&self) -> u64 {
@@ -110,6 +121,12 @@ impl Log {
     }
     pub fn offset(&self) -> u64 {
         self.offset
+    }
+    /// The archive could not be decoded to its end. Earlier rows are usable.
+    pub(crate) fn damaged(&self) -> bool {
+        self.observations
+            .last()
+            .is_some_and(|o| o.issue == Some(Issue::DamagedArchive))
     }
 
     /// Caller must bind prior state to the same file identity, mode and rules.
@@ -122,7 +139,38 @@ impl Log {
         check: impl Fn() -> io::Result<()>,
     ) -> io::Result<(Self, ReadMode)> {
         let size = file.metadata()?.len();
+        if is_archive(&path) {
+            return Self::unpack(path, file, size, synthetic, prior, check);
+        }
         Self::parse(path, file, size, synthetic, prior, check)
+    }
+
+    /// Decode an archive only when its own bytes changed. Rows are streamed,
+    /// so memory holds the longest line rather than the whole log.
+    fn unpack(
+        path: PathBuf,
+        mut file: File,
+        size: u64,
+        synthetic: bool,
+        prior: Option<Self>,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<(Self, ReadMode)> {
+        let mut hash = blake3::Hasher::new();
+        hash_bytes(&mut file, &mut hash, size, &check)?;
+        let archive = Some(hash.finalize().to_hex().to_string());
+        if let Some(old) = prior.filter(|p| p.path == path && p.archive == archive) {
+            return Ok((old, ReadMode::Unchanged));
+        }
+        file.rewind()?;
+        hash.reset();
+        let mut reader = BufReader::new(zstd::Decoder::new(file.take(size))?);
+        let log = Log {
+            path,
+            archive,
+            ..Self::default()
+        };
+        let log = Self::follow(log, &mut reader, hash, synthetic, check)?;
+        Ok((log, ReadMode::Full))
     }
 
     pub fn sample(path: PathBuf, bytes: &[u8]) -> io::Result<Self> {
@@ -174,13 +222,30 @@ impl Log {
             }
         }
         let mut reader = BufReader::new(file.take(size - log.bytes));
+        let log = Self::follow(log, &mut reader, hash, synthetic, check)?;
+        if log.bytes != size {
+            return Err(io::Error::other("扫描期间文件被截断"));
+        }
+        Ok((log, mode))
+    }
+
+    /// Continue `log` with every remaining row. `hash` covers the rows before.
+    fn follow(
+        mut log: Self,
+        reader: &mut impl BufRead,
+        mut hash: blake3::Hasher,
+        synthetic: bool,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<Self> {
         let (mut project, mut model) = (log.project.take(), log.model.take());
         let mut bytes = Vec::new();
         let mut line = log.lines;
         loop {
             check()?;
             bytes.clear();
-            if reader.read_until(b'\n', &mut bytes)? == 0 {
+            let read = reader.read_until(b'\n', &mut bytes);
+            let damaged = read.as_ref().is_err_and(is_damage);
+            if !damaged && read? == 0 {
                 break;
             }
             hash.update(&bytes);
@@ -252,7 +317,9 @@ impl Log {
                 last: None,
                 issue: None,
             };
-            if !bytes.ends_with(b"\n") {
+            if damaged {
+                obs.issue = Some(Issue::DamagedArchive);
+            } else if !bytes.ends_with(b"\n") {
                 obs.issue = Some(Issue::UnfinishedLine);
             } else if let Some(row) = row {
                 obs.time = row["timestamp"]
@@ -307,14 +374,14 @@ impl Log {
                 log.reasoning_effort = None;
             }
             log.observations.push(obs);
+            if damaged {
+                break;
+            }
         }
         log.digest = hash.finalize().to_hex().to_string();
         log.project = project;
         log.model = model;
-        if log.bytes != size {
-            return Err(io::Error::other("扫描期间文件被截断"));
-        }
-        Ok((log, mode))
+        Ok(log)
     }
 }
 
@@ -326,6 +393,25 @@ fn is_link(meta: &fs::Metadata) -> bool {
 #[cfg(not(windows))]
 fn is_link(meta: &fs::Metadata) -> bool {
     meta.is_symlink()
+}
+
+fn has_extension(path: &Path, wanted: &str) -> bool {
+    path.extension()
+        .is_some_and(|x| x.eq_ignore_ascii_case(wanted))
+}
+
+/// Codex compresses idle sessions from X.jsonl to X.jsonl.zst.
+fn is_archive(path: &Path) -> bool {
+    has_extension(path, "zst") && has_extension(&path.with_extension(""), "jsonl")
+}
+
+/// The name of the same session after Codex compresses or restores it.
+pub fn counterpart(path: &Path) -> PathBuf {
+    if is_archive(path) {
+        path.with_extension("")
+    } else {
+        path.with_added_extension("zst")
+    }
 }
 
 // Only an explicitly selected root may resolve through a junction.
@@ -342,14 +428,13 @@ pub fn discover(roots: &[PathBuf], check: impl Fn() -> io::Result<()>) -> io::Re
             }
             if meta.is_dir() {
                 dirs.push(path);
-            } else if meta.is_file()
-                && path
-                    .extension()
-                    .is_some_and(|x| x.eq_ignore_ascii_case("jsonl"))
-            {
+            } else if meta.is_file() && (has_extension(&path, "jsonl") || is_archive(&path)) {
                 paths.insert(path);
             }
         }
     }
-    Ok(paths.into_iter().collect())
+    // Codex publishes one form before it deletes the other, and reads the
+    // plain log itself while both exist.
+    let replaced = |path: &Path| is_archive(path) && paths.contains(&counterpart(path));
+    Ok(paths.iter().filter(|p| !replaced(p)).cloned().collect())
 }

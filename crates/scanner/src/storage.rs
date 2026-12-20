@@ -8,7 +8,7 @@ use std::{
 };
 
 const ID: i32 = 0x41444B31; // ADK1
-pub(crate) const RULES: i64 = 2;
+pub(crate) const RULES: i64 = 3;
 
 #[cfg(windows)]
 fn info(file: &File) -> io::Result<winapi_util::file::Information> {

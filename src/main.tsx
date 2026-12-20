@@ -441,6 +441,19 @@ function App() {
             来源不可用，当前显示上一次完整结果。{data.cache.warning}
           </div>
         )}
+        {!!r?.damaged && (
+          <div className="banner warning" role="alert">
+            {r.damaged} 份压缩日志损坏或不完整，只统计了能读出的部分。
+            <button
+              onClick={() => {
+                filter({});
+                nav('events', 'undated');
+              }}
+            >
+              查看
+            </button>
+          </div>
+        )}
         {section !== 'files' && !noSelection && (
           <div className="chips">
             {conditions.map((k) => (

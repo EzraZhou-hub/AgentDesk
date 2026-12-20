@@ -38,7 +38,7 @@ use std::{
 };
 
 const HELP: &str = "agentdesk-ledger [选项] <目录> [目录...]
-只读扫描 JSONL。默认输出 JSON，未指定日期时统计所有日期。
+只读扫描 JSONL 及 Codex 压缩的 .jsonl.zst。默认输出 JSON，未指定日期时统计所有日期。
   --data-dir <目录>            启用 SQLite，数据目录须已存在且与来源分离
   --progress                   在标准错误中显示扫描进度，Ctrl+C 可取消
   --rebuild                    忽略旧记录，完整重建本次范围
@@ -172,6 +172,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let report = ledger.query(query)?;
     if report.sources.is_empty() {
         eprintln!("所选目录下没有 JSONL 文件");
+    }
+    if report.damaged > 0 {
+        eprintln!(
+            "注意：{} 份压缩日志损坏或不完整，只统计了能读出的部分。",
+            report.damaged
+        );
     }
     let mut out = io::BufWriter::new(io::stdout().lock());
     if as_text {

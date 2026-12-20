@@ -1,4 +1,4 @@
-use agentdesk_ledger::{Ledger, Log, Options, Query, Report, Status, Totals, scan};
+use agentdesk_ledger::{Filter, Ledger, Log, Options, Query, Report, Status, Totals, scan};
 use std::path::PathBuf;
 
 fn fixture(name: &str) -> PathBuf {
@@ -229,4 +229,57 @@ fn edge_cases_preserve_unknowns_and_reject_conflicts() {
             .unwrap()
             .contains("sample-private-text")
     );
+}
+
+fn compressed(session: &str) -> Report {
+    Ledger::read(&[fixture("compressed")], true)
+        .unwrap()
+        .query(Query {
+            session: Filter::Exact(session.into()),
+            ..Query::default()
+        })
+        .unwrap()
+}
+
+#[test]
+fn compressed_log_is_counted_with_the_same_evidence() {
+    let report = compressed("packed-only");
+    assert_eq!(
+        (report.confirmed.total, report.included, report.review),
+        (160, 2, 0)
+    );
+    let [first, second] = report.events.as_slice() else {
+        unreachable!()
+    };
+    assert!(first.file.ends_with("only.jsonl.zst"));
+    assert_eq!((first.line, first.counted_total), (3, Some(60)));
+    assert_eq!(
+        (second.baseline_line, second.line, second.counted_total),
+        (Some(3), 4, Some(100))
+    );
+}
+
+#[test]
+fn plain_log_wins_while_its_archive_still_exists() {
+    let report = compressed("packed-both");
+    assert_eq!((report.confirmed.total, report.included), (150, 3));
+    assert!(report.events.iter().all(|e| e.file.ends_with("both.jsonl")));
+    let files: Vec<_> = report
+        .sources
+        .iter()
+        .map(|s| s.file.file_name().unwrap().to_str().unwrap())
+        .collect();
+    assert_eq!(files, ["both.jsonl", "damaged.jsonl.zst", "only.jsonl.zst"]);
+}
+
+#[test]
+fn damaged_archive_keeps_its_readable_part_and_asks_for_review() {
+    let report = compressed("packed-damaged");
+    assert_eq!(
+        (report.confirmed.total, report.included, report.review),
+        (70, 2, 1)
+    );
+    let lost = report.events.last().unwrap();
+    assert_eq!((lost.rule, lost.line), ("damaged_archive", 5));
+    assert_eq!((&lost.status, lost.day), (&Status::Review, None));
 }
