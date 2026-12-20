@@ -5,7 +5,11 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
 };
 use tempfile::TempDir;
 
@@ -488,6 +492,37 @@ fn damaged_copy_does_not_dispute_the_intact_log() {
     let lost = &report["events"][3];
     assert_eq!(lost["rule"], "damaged_archive");
     assert_eq!(lost["line"], 6);
+}
+
+#[test]
+fn a_log_that_codex_is_still_writing_is_not_a_failed_source() {
+    let c = Case::new();
+    let old = fixture("append/old.jsonl");
+    let full = fixture("append/current.jsonl");
+    fs::write(c.file(), &old).unwrap();
+    let done = AtomicBool::new(false);
+    thread::scope(|s| {
+        s.spawn(|| {
+            let mut log = fs::OpenOptions::new().append(true).open(c.file()).unwrap();
+            // Limited, so that a failing scan cannot fill the disk.
+            for _ in 0..100_000 {
+                if done.load(Ordering::Relaxed) {
+                    break;
+                }
+                let row = br#"{"type":"event_msg","payload":{"type":"agent_message"}}"#;
+                log.write_all(row).unwrap();
+                log.write_all(b"\n").unwrap();
+            }
+            log.write_all(&full[old.len()..]).unwrap();
+        });
+        let scans: Vec<_> = (0..20)
+            .map(|_| c.request(Mode::Refresh).run(&Cancel::default(), |_| {}))
+            .map(|out| out.map_or("failed", |out| out.info.status))
+            .collect();
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(scans, ["fresh"; 20]);
+    });
+    assert_eq!(result(&c.verify().ledger)["confirmed"]["total"], 202);
 }
 
 #[test]

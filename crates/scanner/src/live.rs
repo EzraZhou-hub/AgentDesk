@@ -1,0 +1,187 @@
+//! Follows Codex logs while they grow. Reads new rows only, stores nothing.
+use crate::open_source;
+use agentdesk_ledger::{
+    discover,
+    live::{Live, Session, current, stamp, summarize},
+};
+use chrono::{DateTime, Local};
+use serde::Serialize;
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
+    mem,
+    path::{Path, PathBuf},
+    slice,
+};
+
+type Time = DateTime<Local>;
+
+/// Holds the last row of almost every log.
+const TAIL: u64 = 64 * 1024;
+/// Idle logs looked at per poll. Folder listings do not show that an open file
+/// has grown, so each look has to open the log.
+const BATCH: usize = 256;
+
+#[derive(Serialize)]
+pub struct View {
+    /// Turns that ended while watching. A change means the ledger is behind.
+    pub finished: u64,
+    /// Logs that could not be read at the last look.
+    pub unreadable: usize,
+    #[serde(flatten)]
+    pub live: Live,
+}
+
+#[derive(Default)]
+struct Tail {
+    id: String,
+    /// Zero until the first look.
+    len: u64,
+    /// End of the last complete row that was read.
+    offset: u64,
+    /// Kept for logs with recent rows. Others are read once they grow.
+    session: Option<Session>,
+    failed: bool,
+}
+
+pub struct Monitor {
+    root: PathBuf,
+    logs: BTreeMap<PathBuf, Tail>,
+    round: usize,
+    finished: u64,
+    started: bool,
+}
+
+impl Monitor {
+    pub fn open(root: &Path) -> io::Result<Self> {
+        Ok(Self {
+            root: root.canonicalize()?,
+            logs: BTreeMap::new(),
+            round: 0,
+            finished: 0,
+            started: false,
+        })
+    }
+
+    /// Take in everything written since the last poll. A folder that cannot be
+    /// listed is an error and changes nothing.
+    pub fn poll(&mut self, now: Time) -> io::Result<()> {
+        let roots = slice::from_ref(&self.root);
+        let paths = discover(roots, || Ok(()))?;
+        let mut known = mem::take(&mut self.logs);
+        // Codex only compresses sessions that have been idle for days.
+        self.logs = paths
+            .into_iter()
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|x| !x.eq_ignore_ascii_case("zst"))
+            })
+            .map(|p| {
+                let tail = known.remove(&p).unwrap_or_default();
+                (p, tail)
+            })
+            .collect();
+
+        let idle = self.logs.values().filter(|t| t.idle()).count();
+        let rounds = idle.div_ceil(BATCH).max(1);
+        self.round = (self.round + 1) % rounds;
+        let mut nth = 0;
+        for (path, tail) in &mut self.logs {
+            if tail.idle() {
+                nth += 1;
+                if nth % rounds != self.round {
+                    continue;
+                }
+            }
+            match tail.follow(path, roots, now) {
+                Ok(ended) if self.started => self.finished += ended,
+                // A log can be gone by now. The next poll no longer lists it.
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    tail.failed = true;
+                    continue;
+                }
+                _ => {}
+            }
+            tail.failed = false;
+            tail.forget(now);
+        }
+        self.started = true;
+        Ok(())
+    }
+
+    pub fn view(&self, now: Time) -> View {
+        let sessions = self.logs.values().filter_map(|t| t.session.as_ref());
+        View {
+            finished: self.finished,
+            unreadable: self.logs.values().filter(|t| t.failed).count(),
+            live: summarize(sessions, now),
+        }
+    }
+}
+
+impl Tail {
+    fn idle(&self) -> bool {
+        self.session.is_none() && self.len > 0
+    }
+
+    /// Read what was added. Returns how many turns ended in it.
+    fn follow(&mut self, path: &Path, roots: &[PathBuf], now: Time) -> io::Result<u64> {
+        // Most logs are idle, and their length settles it.
+        if self.idle() && File::open(path)?.metadata()?.len() == self.len {
+            return Ok(0);
+        }
+        let (mut file, id) = open_source(path, roots)?;
+        let len = file.metadata()?.len();
+        if id != self.id || len < self.len {
+            // First look, or the log was replaced or rewritten.
+            let quiet = last_row(&mut file, len)?.is_some_and(|t| !current(t, now));
+            *self = Self {
+                id,
+                ..Self::default()
+            };
+            if quiet {
+                self.len = len;
+            }
+        }
+        if len == self.len {
+            return Ok(0);
+        }
+        // Rows that were there before are history, even when read only now.
+        let news = self.len;
+        let session = self.session.get_or_insert_default();
+        let mut reader = BufReader::with_capacity(TAIL as usize, file);
+        reader.seek(SeekFrom::Start(self.offset))?;
+        let mut row = Vec::new();
+        let mut ended = 0;
+        // An unfinished row is read again once the rest has arrived.
+        while reader.read_until(b'\n', &mut row)? > 0 && row.ends_with(b"\n") {
+            if session.apply(&row) && self.offset >= news {
+                ended += 1;
+            }
+            self.offset += row.len() as u64;
+            row.clear();
+        }
+        self.len = len;
+        Ok(ended)
+    }
+
+    fn forget(&mut self, now: Time) {
+        if let Some(session) = &mut self.session {
+            session.prune(now);
+            if !session.active(now) {
+                self.session = None;
+                self.offset = 0;
+            }
+        }
+    }
+}
+
+/// When the last complete row was written. Unknown if it is too long to fit.
+fn last_row(file: &mut File, len: u64) -> io::Result<Option<Time>> {
+    file.seek(SeekFrom::Start(len.saturating_sub(TAIL)))?;
+    let mut end = Vec::new();
+    file.take(TAIL).read_to_end(&mut end)?;
+    // The first piece can start inside a row, the last can be unfinished.
+    Ok(end.split(|b| *b == b'\n').rev().find_map(stamp))
+}

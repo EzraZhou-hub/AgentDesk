@@ -74,6 +74,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .manage(app::Desk::new(data, skip_scan || smoke))
         .invoke_handler(tauri::generate_handler![
             app::dashboard,
+            app::live,
             app::cancel,
             app::update_source
         ])

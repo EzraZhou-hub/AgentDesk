@@ -3,11 +3,12 @@ import './fd/components.css';
 import './fd/icons.js';
 import './fd/components.js';
 import './style.css';
-import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import { type SetStateAction, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { Icon, Models, Spark, Trend } from './Charts';
 import { Events, Evidence, Files, Modal } from './Details';
+import { LivePage, useLive } from './Live';
 import {
   type Dimension,
   type Filters,
@@ -26,8 +27,8 @@ import {
   selector,
 } from './model';
 
-const names = { overview: '用量概览', events: '事件明细', files: '数据源' };
-const navigation = { overview: 'grid', events: 'list-bullet', files: 'folder' };
+const names = { live: '实时监测', overview: '用量概览', events: '事件明细', files: '数据源' };
+const navigation = { live: 'bolt', overview: 'grid', events: 'list-bullet', files: 'folder' };
 const metrics = [
   ['total', '总用量', 'chart-bar'],
   ['input', '输入', 'arrow-down-right'],
@@ -187,7 +188,7 @@ function App() {
       ? localStorage.theme === 'dark'
       : matchMedia('(prefers-color-scheme: dark)').matches,
   );
-  const [section, setSection] = useState<Section>('overview');
+  const [section, setSection] = useState<Section>('live');
   const [range, setRange] = useState(7);
   const [end, setEnd] = useState(() => date(new Date()));
   const [filters, setFilters] = useState<Filters>({});
@@ -201,12 +202,29 @@ function App() {
   const [progress, setProgress] = useState<[number, number]>();
   const [event, setEvent] = useState<Row>();
   const [confirm, setConfirm] = useState(false);
+  const live = useLive();
   const days = useMemo(() => dates(end, range), [end, range]);
   const r = data?.report;
   const source = !r ? '正在加载…' : !data?.cache ? '未连接日志' :
     leaf(r.roots[0]) === 'sessions' ? 'Codex 会话' : leaf(r.roots[0]);
   const busy = !!pending;
-  const connected = !!data?.cache && !data.cache.warning;
+  const connected = section === 'live' ? !!live.view && !live.error : !!data?.cache && !data.cache.warning;
+  const ranged = section === 'overview' || section === 'events';
+  // The automatic update in progress, and the turns it or the last one covered.
+  const quiet = useRef<Promise<void>>(Promise.resolve());
+  const covered = useRef({ turns: 0, at: 0 });
+  const turns = live.view?.finished ?? 0;
+  useEffect(() => {
+    if (section === 'live' || busy || turns === covered.current.turns) return;
+    const timer = setTimeout(() => {
+      covered.current = { turns, at: Date.now() };
+      quiet.current = quiet.current
+        .then(() => invoke<boolean>('update_source', { action: 'refresh', progress: new Channel() }))
+        .then((changed) => { if (changed) reload(); })
+        .catch((e) => setError(String(e)));
+    }, Math.max(0, covered.current.at + 15000 - Date.now()));
+    return () => clearTimeout(timer);
+  }, [section, busy, turns]);
   useLayoutEffect(() => {
     document.documentElement.dataset.fdTheme = dark ? 'dark' : 'light';
     localStorage.theme = dark ? 'dark' : 'light';
@@ -242,7 +260,16 @@ function App() {
     };
   }, [version, days, end, filters, section, status, page]);
 
-  function nav(s: Section, next = 'all') {
+  /** A range that ended today still does after midnight. */
+  function follow() {
+    setEnd((day) => (day === data?.today ? date(new Date()) : day));
+  }
+  function reload() {
+    follow();
+    setVersion((v) => v + 1);
+  }
+  function nav(s: SetStateAction<Section>, next = 'all') {
+    follow();
     setSection(s);
     setPage(0);
     setStatus(next);
@@ -272,6 +299,7 @@ function App() {
     setProgress(undefined);
     const channel = new Channel<[number, number]>();
     channel.onmessage = setProgress;
+    await quiet.current;
     try {
       const changed = await invoke<boolean>('update_source', { action, progress: channel });
       if (changed) {
@@ -279,10 +307,10 @@ function App() {
           setRange(7);
           setEnd(date(new Date()));
           filter({});
-          nav('overview');
+          nav((s) => (s === 'live' ? s : 'overview'));
         }
         setPage(0);
-        if (action !== 'startup') setVersion((v) => v + 1);
+        if (action !== 'startup') reload();
       }
     } catch (e) {
       const reason = String(e);
@@ -363,7 +391,7 @@ function App() {
             {data && (
               <div className="sub">
                 <span className="connection" data-connected={connected} title={source}>{source}</span>
-                {section !== 'files' && (
+                {ranged && (
                   <span>
                     {days[0]}
                     {range > 1 ? ' 至 ' + end : ''}
@@ -374,7 +402,7 @@ function App() {
             )}
           </div>
           <div className="controls">
-            {section !== 'files' && data && (
+            {ranged && data && (
               <>
                 <div className="fd-segmented" role="radiogroup" aria-label="统计周期">
                   {[1, 7, 30].map((n) => (
@@ -411,7 +439,11 @@ function App() {
                 </label>
               </>
             )}
-            {refresh}
+            {section !== 'live' ? refresh : (
+              <span className="connection" data-connected={connected}>
+                {connected ? '监测中' : live.error ? '正在重试' : '未监测'}
+              </span>
+            )}
           </div>
         </header>
         {busy && (
@@ -436,12 +468,12 @@ function App() {
             <button onClick={() => setError('')}>关闭</button>
           </div>
         )}
-        {data?.cache?.warning && (
+        {section !== 'live' && data?.cache?.warning && (
           <div className="banner warning" role="alert">
             来源不可用，当前显示上一次完整结果。{data.cache.warning}
           </div>
         )}
-        {!!r?.damaged && (
+        {section !== 'live' && !!r?.damaged && (
           <div className="banner warning" role="alert">
             {r.damaged} 份压缩日志损坏或不完整，只统计了能读出的部分。
             <button
@@ -454,7 +486,7 @@ function App() {
             </button>
           </div>
         )}
-        {section !== 'files' && !noSelection && (
+        {ranged && !noSelection && (
           <div className="chips">
             {conditions.map((k) => (
               <button
@@ -473,7 +505,8 @@ function App() {
             </button>
           </div>
         )}
-        {data && r && (
+        {section === 'live' && <LivePage live={live} busy={busy} connect={update} />}
+        {section !== 'live' && data && r && (
           <>
             {section === 'overview' && (
               <>
@@ -644,7 +677,7 @@ function App() {
             <footer>仅统计日志中可确认的 Token 用量，不代表订阅额度或实际账单。</footer>
           </>
         )}
-        {!r && !error && !busy && <p role="status">正在加载账本…</p>}
+        {section !== 'live' && !r && !error && !busy && <p role="status">正在加载账本…</p>}
       </main>
       {event && <Evidence e={event} close={() => setEvent(undefined)} />}
       {confirm && (

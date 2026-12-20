@@ -1,6 +1,9 @@
 use agentdesk_ledger::{Ledger, Query, Status};
-use agentdesk_scanner::{Cancel, Mode, Progress, Request, ScanInfo};
-use chrono::{Local, NaiveDate};
+use agentdesk_scanner::{
+    Cancel, Mode, Progress, Request, ScanInfo,
+    live::{self, Monitor},
+};
+use chrono::{DateTime, Local, NaiveDate};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -22,11 +25,15 @@ fn empty() -> Snapshot {
     }
 }
 
+/// The folder being followed and what is known about its logs.
+type Watched = Option<(PathBuf, Monitor)>;
+
 pub struct Desk {
     data: PathBuf,
     skip_scan: bool,
     snapshot: Mutex<Arc<Snapshot>>,
     task: Mutex<Option<Cancel>>,
+    watched: Arc<Mutex<Watched>>,
 }
 impl Desk {
     pub fn new(data: PathBuf, skip_scan: bool) -> Self {
@@ -35,6 +42,7 @@ impl Desk {
             skip_scan,
             snapshot: Mutex::new(Arc::new(empty())),
             task: Mutex::default(),
+            watched: Arc::default(),
         }
     }
 }
@@ -120,6 +128,38 @@ pub async fn dashboard(state: State<'_, Desk>, view: View) -> Result<Value, Stri
     tauri::async_runtime::spawn_blocking(move || summarize(&snapshot, view, &data))
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// Follow the connected source. Nothing is watched while there is none.
+fn watch(
+    watched: &mut Watched,
+    root: Option<PathBuf>,
+    now: DateTime<Local>,
+) -> std::io::Result<Option<live::View>> {
+    let Some(root) = root else {
+        *watched = None;
+        return Ok(None);
+    };
+    let (_, monitor) = match watched.take().filter(|(path, _)| *path == root) {
+        Some(same) => watched.insert(same),
+        None => {
+            let monitor = Monitor::open(&root)?;
+            watched.insert((root, monitor))
+        }
+    };
+    monitor.poll(now)?;
+    Ok(Some(monitor.view(now)))
+}
+
+#[tauri::command]
+pub async fn live(state: State<'_, Desk>) -> Result<Option<live::View>, String> {
+    let root = state.snapshot.lock().unwrap().root.clone();
+    let watched = state.watched.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        watch(&mut watched.lock().unwrap(), root, Local::now()).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -300,6 +340,33 @@ mod tests {
         assert!(report(&after).events.is_empty());
         assert_eq!(report(&after).confirmed.total, 0);
         assert!(!data.join("data/usage.sqlite3").exists());
+    }
+
+    #[test]
+    fn live_view_follows_the_selected_source() {
+        let base = tempfile::tempdir().unwrap();
+        let now = Local::now();
+        let source = |name: &str, tokens: u64| {
+            let dir = base.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let usage = json!({"input_tokens": tokens, "output_tokens": 0});
+            let row = json!({"timestamp": now.to_rfc3339(), "type": "event_msg",
+                "payload": {"type": "token_count", "info": {
+                    "total_token_usage": usage, "last_token_usage": usage}}});
+            std::fs::write(dir.join("a.jsonl"), format!("{row}\n")).unwrap();
+            dir
+        };
+        let (a, b) = (source("a", 100), source("b", 7));
+        let mut slot = None;
+        let mut today = |root: Option<&PathBuf>| {
+            watch(&mut slot, root.cloned(), now).map(|v| v.map(|v| v.live.today.total))
+        };
+        assert_eq!(today(None).unwrap(), None);
+        assert_eq!(today(Some(&a)).unwrap(), Some(100));
+        assert_eq!(today(Some(&b)).unwrap(), Some(7));
+        assert!(today(Some(&base.path().join("gone"))).is_err());
+        assert_eq!(today(Some(&a)).unwrap(), Some(100));
+        assert_eq!(today(None).unwrap(), None);
     }
 
     #[test]

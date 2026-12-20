@@ -1,6 +1,8 @@
 # AgentDesk
 
-AgentDesk 是一款 Windows x64 桌面应用，在本机只读分析 Codex 会话日志。可以查看每天的 Token 用量、输入输出占比和模型分布，按项目、模型或会话查找用量来源，再打开事件核对文件、行号、基线和计数差值。
+AgentDesk 是一款 Windows x64 桌面应用，在本机只读分析 Codex 会话日志。打开后可以实时看到哪个工作空间正在调用哪个模型、用了多少 Token，也可以查看每天的 Token 用量、输入输出占比和模型分布，按项目、模型或会话查找用量来源，再打开事件核对文件、行号、基线和计数差值。
+
+![AgentDesk 实时监测，使用合成日志展示](docs/screenshots/live.png)
 
 ![AgentDesk 用量概览，使用合成日志展示](docs/screenshots/overview.png)
 
@@ -31,8 +33,10 @@ python scripts/build-msi.py --verify
 
 ## 打开桌面开发版
 
-双击 `target\debug\agentdesk.exe`，默认自动加载当前用户的 Codex 会话，显示近 7 天统计。设置了 `CODEX_HOME` 时只查找该目录下的 `sessions`，否则查找 `%USERPROFILE%\.codex\sessions`。支持用户目录联接，不搜索其他磁盘或归档目录。缺少日志且没有可用缓存时，界面会提示并显示空状态。
+双击 `target\debug\agentdesk.exe`，默认自动加载当前用户的 Codex 会话并停在「实时监测」，「用量概览」显示近 7 天统计。设置了 `CODEX_HOME` 时只查找该目录下的 `sessions`，否则查找 `%USERPROFILE%\.codex\sessions`。支持用户目录联接，不搜索其他磁盘或归档目录。缺少日志且没有可用缓存时，界面会提示并显示空状态。
 
+- 「实时监测」每秒检查一次日志，只读新增部分，按工作空间和模型列出正在调用的轮次、本轮用量、最近一次调用和上下文占用。Codex 在每次模型调用结束后才写入用量，所以数字按次更新，不逐字跳动。超过 15 分钟没有新记录的轮次标为「可能已中断」。
+- 停在其他页面时，Codex 每结束一轮，统计会自动更新，两次之间至少相隔 15 秒。实时页的今日用量可能高于概览，因为概览把无法核对的调用放进「待核对」。
 - 「选择日志目录」用于真实日志。程序只读扫描所选目录，未确认的初始用量进入待核对。
 - Codex 压缩旧会话生成的 `.jsonl.zst` 也会统计，边解压边读取，不改动原文件。同名的两种日志并存时只计未压缩的一份，压缩包损坏或不完整时界面会提示，并只统计能读出的部分。
 - 「模型分布」和「用量排行 → 模型」列出筛选范围内已纳入用量的思考强度。打开「事件明细」可查看每轮的档位和日志原值，例如高（high）。未记录时显示“未知”，不会根据推理输出 Token 数推算。
@@ -98,7 +102,7 @@ cargo run --locked -- fixtures/mixed
 
 ## 测试与验证
 
-`fixtures/` 中的 JSONL 均为合成测试样例，请勿将个人会话日志放入该目录。安装 Python Playwright 并构建桌面开发版后，可运行 `python scripts/check-desktop.py --auto` 和 `python scripts/check-desktop.py --scale-125` 验证界面、启动扫描和缩放。
+`fixtures/` 中的 JSONL 均为合成测试样例，请勿将个人会话日志放入该目录。安装 Python Playwright 并构建桌面开发版后，可运行 `python scripts/check-desktop.py --auto` 和 `python scripts/check-desktop.py --scale-125` 验证界面、启动扫描、实时监测和缩放。
 
 本机验证环境为 Windows x64、Rust 1.97 MSVC、VS 2022 C++ 工具链、Windows SDK 和 WebView2 Runtime。下列命令验证命令行和最小 WebView2 窗口。完整桌面端需先构建前端，见上文。以下临时目录设置仅影响当前 PowerShell 会话及其子进程。
 

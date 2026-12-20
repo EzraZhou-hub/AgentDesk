@@ -4,7 +4,7 @@ AgentDesk 0.1.4 | Windows x64 | 内部试用 / Internal trial
 
 需要 Windows x64 和已安装的 Microsoft Edge WebView2 Runtime。安装包未签名，未捆绑运行时。离线机器请预先准备 Microsoft WebView2 Evergreen 独立安装程序 x64。
 
-升级前请关闭 AgentDesk，安装程序会替换旧版并保留用户数据。双击 AgentDesk-0.1.4-x64-Setup.exe 并确认安装。安装完成后，当前用户的桌面和开始菜单都会创建 AgentDesk 快捷方式。正常启动会自动只读扫描 CODEX_HOME 下的 sessions，未设置时使用当前用户的 .codex\sessions。显示近 7 天用量。点击事件可核对来源、行号和计数变化。
+升级前请关闭 AgentDesk，安装程序会替换旧版并保留用户数据。双击 AgentDesk-0.1.4-x64-Setup.exe 并确认安装。安装完成后，当前用户的桌面和开始菜单都会创建 AgentDesk 快捷方式。正常启动会自动只读扫描 CODEX_HOME 下的 sessions，未设置时使用当前用户的 .codex\sessions。打开后停在「实时监测」，显示正在调用的工作空间、模型和 Token 用量，每次模型调用结束后约 1 秒更新。「用量概览」显示近 7 天用量，Codex 每结束一轮会自动更新。点击事件可核对来源、行号和计数变化。
 
 如需跳过自动扫描，安装后按 Win + R，输入 "%LOCALAPPDATA%\Programs\AgentDesk\agentdesk.exe" --no-scan，跳过启动扫描。在「数据源」可关闭启动扫描、重新自动识别或手动选择其他日志目录。未找到日志且没有缓存时会显示空状态。缓存含本地路径、项目、模型和会话标识，请勿分享私人数据。
 
@@ -16,7 +16,7 @@ English guide
 
 Requires 64-bit Windows and Microsoft Edge WebView2 Runtime. This unsigned installer does not include the runtime. For offline systems, prepare the x64 Evergreen Standalone Installer in advance.
 
-Close AgentDesk before upgrading. Setup replaces the previous version and keeps user data. Double-click AgentDesk-0.1.4-x64-Setup.exe and confirm the per-user installation. Shortcuts appear on your desktop and Start menu. A normal launch automatically reads sessions under CODEX_HOME or, if unset, %USERPROFILE%\.codex\sessions. The overview shows the last seven days. Open an event to inspect its source, line and delta. The interface is in Chinese.
+Close AgentDesk before upgrading. Setup replaces the previous version and keeps user data. Double-click AgentDesk-0.1.4-x64-Setup.exe and confirm the per-user installation. Shortcuts appear on your desktop and Start menu. A normal launch automatically reads sessions under CODEX_HOME or, if unset, %USERPROFILE%\.codex\sessions. It opens on 实时监测, which shows the workspaces and models in use and their tokens about a second after each model call ends. The overview (用量概览) shows the last seven days and updates when a Codex turn ends. Open an event to inspect its source, line and delta. The interface is in Chinese.
 
 To skip the initial scan, press Win + R and enter "%LOCALAPPDATA%\Programs\AgentDesk\agentdesk.exe" --no-scan to skip startup scanning. Under 数据源, disable scanning on startup, retry detection or choose another log directory. If logs and cache are unavailable, the dashboard stays empty. Scanning is read-only. Cache metadata includes paths, projects, models and session IDs. Keep it private.
 

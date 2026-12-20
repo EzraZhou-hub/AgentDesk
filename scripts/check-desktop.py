@@ -1,5 +1,5 @@
 """Test empty state and isolated synthetic logs in a hidden WebView2 profile."""
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import json
 import tempfile
 import os
@@ -19,6 +19,8 @@ temp = tempfile.TemporaryDirectory(prefix="ui-", dir=scratch)
 profile = Path(temp.name)
 exe = root / "target/debug/agentdesk.exe"
 settings = os.environ.copy()
+# Even an empty value moves the profile, so the app refuses to start with one.
+settings.pop("WEBVIEW2_USER_DATA_FOLDER", None)
 auto = "--auto" in sys.argv
 # Never point automated UI tests at the developer's Codex directory.
 home = profile / "mock codex"
@@ -32,6 +34,30 @@ def write_session():
     (sessions / "synthetic.jsonl").write_text(
         fixture.replace("2026-12-15", date.today().isoformat()), encoding="utf8"
     )
+
+class Codex:
+    """Writes a log the way Codex does: row by row through one open handle."""
+    logs = []
+    def __init__(self, name, model, effort, minutes_ago=0):
+        self.file = open(sessions / f"{name}.jsonl", "x", encoding="utf8", newline="\n")
+        self.logs.append(self.file)
+        self.model, self.effort, self.ago, self.total = model, effort, minutes_ago, 0
+        self.row("session_meta", id=name, cwd="D:\\Projects\\Live")
+    def row(self, kind, **payload):
+        stamp = (datetime.now().astimezone() - timedelta(minutes=self.ago)).isoformat()
+        self.file.write(json.dumps({"timestamp": stamp, "type": kind, "payload": payload}) + "\n")
+        self.file.flush()
+    def start(self):
+        self.row("event_msg", type="task_started", turn_id="t", model_context_window=1000)
+        self.row("turn_context", turn_id="t", cwd="D:\\Projects\\Live", model=self.model, effort=self.effort)
+    def call(self, tokens):
+        self.total += tokens
+        usage = lambda n: {"input_tokens": n, "cached_input_tokens": 0, "output_tokens": 0,
+                           "reasoning_output_tokens": 0, "total_tokens": n}
+        self.row("event_msg", type="token_count", info={"total_token_usage": usage(self.total),
+                 "last_token_usage": usage(tokens), "model_context_window": 1000})
+    def end(self):
+        self.row("event_msg", type="task_complete", turn_id="t")
 
 def write_week():
     sessions.mkdir(parents=True, exist_ok=True)
@@ -84,24 +110,78 @@ try:
         print("test profile", profile)
         click = lambda sel: page.locator(sel).first.evaluate("el=>el.click()")
         wait = lambda sel: page.locator(sel).first.wait_for(state="attached")
+
+        def overview(total):
+            click('nav [title="用量概览"]')
+            wait(f'[data-total="{total}"]')
+
+        def check_live():
+            """Rows must show up by themselves while Codex holds the log open."""
+            spaces = page.locator(".spaces")
+            shows = lambda text: spaces.get_by_text(text).first.wait_for(state="attached")
+            row = lambda model: page.locator(".spaces tbody tr", has=page.get_by_text(model)).last
+            assert page.locator("nav [aria-current]").get_attribute("title") == "实时监测"
+            main = Codex("live-main", "gpt-live", "high")
+            main.start()
+            shows("gpt-live")
+            assert "正在调用 00:" in spaces.inner_text(), spaces.inner_text()
+            assert "思考强度 高" in row("gpt-live").inner_text()
+            main.call(100)
+            main.call(40)
+            row("gpt-live").get_by_text("140", exact=True).wait_for(state="attached")
+            assert row("gpt-live").locator("td").all_inner_texts()[1:] == ["40", "4%"]
+            reviewer = Codex("live-review", "codex-auto-review", "low")
+            reviewer.start()
+            shows("codex-auto-review")
+            assert "1个空间" in page.locator(".metric").first.inner_text().replace(" ", "")
+            assert "2 个模型 · 2 个会话" in page.locator(".metric").first.inner_text()
+            lost = Codex("live-lost", "gpt-lost", "low", minutes_ago=20)
+            lost.start()
+            shows("可能已中断 · 20 分钟没有新记录")
+            page.locator(".minutes [tabindex]").last.focus()
+            assert "gpt-live" in page.locator(".minutes [tabindex]:focus .tip").inner_text()
+            if "--screenshots" in sys.argv:
+                page.screenshot(path=shots/"live.png", full_page=True)
+            # The overview follows once a turn ends. Only the second call has a baseline.
+            overview(700)
+            main.end()
+            wait('[data-total="740"]')
+            assert not page.locator(".banner").count()
+            click('nav [title="实时监测"]')
+            shows("刚刚结束")
+            for log in Codex.logs:
+                log.close()
+            sessions.rename(home / "away")
+            page.get_by_text("暂时读不到日志").wait_for(state="attached")
+            assert "gpt-live" in spaces.inner_text()
+            (home / "away").rename(sessions)
+            page.get_by_text("暂时读不到日志").wait_for(state="detached")
+            for log in Codex.logs:
+                Path(log.name).unlink()
+            spaces.get_by_text("gpt-live").wait_for(state="detached")
+            print("live-ok")
         if auto:
-            wait('[data-total="700"]')
+            wait(".sub")
+            check_live()
+            page.reload()
+            overview(700)
             assert "Codex 会话" in page.locator(".sub").inner_text()
             click("nav button:last-child")
             wait(".source")
             assert str(sessions) in page.locator(".source").inner_text()
             assert page.locator(".autoStart input").is_checked()
             page.reload()
-            wait('[data-total="700"]')
+            overview(700)
             click("nav button:last-child")
             wait(".source")
             assert "复用 1" in page.locator(".source").inner_text()
             click(".autoStart input")
             page.reload()
-            wait('[data-total="0"]')
-            wait('.empty')
+            wait('.live .empty')
             if "--screenshots" in sys.argv:
                 page.screenshot(path=shots/"empty.png")
+            overview(0)
+            wait('.empty')
             assert "合成样例" not in page.locator("body").inner_text()
             click("nav button:last-child")
             wait(".source")
@@ -120,7 +200,8 @@ try:
             sessions.rename(home / "offline")
             page.reload()
             wait('[role="alert"]')
-            wait('[data-total="0"]')
+            wait('.live .empty')
+            overview(0)
             wait('.empty')
             assert "合成样例" not in page.locator("body").inner_text()
             assert "未加载本机 Codex 会话" in page.locator('[role="alert"]').inner_text()
@@ -134,7 +215,7 @@ try:
             write_week()
             page.reload()
             print("codex-auto-ok")
-        wait('[data-total="1088049"]')
+        overview(1088049)
         wait("canvas")
         assert "思考强度 中、高" in page.locator(".modelList").inner_text()
         click(".ranking .tabs button:nth-child(2)")
@@ -154,6 +235,10 @@ try:
 
         for width, height in [(1280,900),(1001,760),(990,760),(780,660),(770,600)]:
             resize(width, height)
+            click('nav [title="实时监测"]')
+            wait(".live .metrics")
+            assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+            overview(1088049)
             for theme in ["light","dark"]:
                 if page.get_attribute("html","data-fd-theme") != theme:
                     click(".sideBottom button")
@@ -215,20 +300,19 @@ try:
         wait(".pagination")
         click(".pagination button:last-child")
         page.wait_for_function("document.querySelector('.pagination').innerText.includes('2 / 6')")
-        click("nav button")
-        wait('[data-total="1088049"]')
+        overview(1088049)
         click(".notice button:nth-child(2)")
         wait(".eventRow .review")
         if "--screenshots" in sys.argv:
             page.screenshot(path=shots/"events.png")
-        click("nav button")
+        overview(1088049)
         wait(".notice")
         click(".notice button:nth-child(3)")
         wait(".file small")
         if "--screenshots" in sys.argv:
             page.screenshot(path=shots/"source.png")
         assert "完整副本" in page.locator(".file small").first.inner_text()
-        click("nav button")
+        overview(1088049)
         wait(".fd-segmented")
         click(".fd-segmented input")
         wait('[data-total="165094"]')
@@ -248,6 +332,8 @@ try:
         page.evaluate("document.title='agentdesk-smoke-ok'")
         process.wait(8)
 finally:
+    for log in Codex.logs:
+        log.close()
     if process.poll() is None:
         process.terminate()
         process.wait(8)

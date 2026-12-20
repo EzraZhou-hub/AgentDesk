@@ -46,7 +46,7 @@ export function Spark({ points }: { points: (number | null)[] }) {
   );
 }
 
-function scaleLabel(x: number) {
+export function scaleLabel(x: number) {
   if (x >= 1e9) return +(x / 1e9).toFixed(2) + 'B';
   if (x >= 1e6) return +(x / 1e6).toFixed(2) + 'M';
   return x >= 1000 ? +(x / 1000).toFixed(1) + 'k' : x;

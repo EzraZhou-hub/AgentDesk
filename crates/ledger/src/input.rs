@@ -70,7 +70,7 @@ pub(crate) struct Observation {
     pub(crate) issue: Option<Issue>,
 }
 
-fn label(value: &Value) -> Option<String> {
+pub(crate) fn label(value: &Value) -> Option<String> {
     value
         .as_str()
         .filter(|s| !s.trim().is_empty())
@@ -79,6 +79,17 @@ fn label(value: &Value) -> Option<String> {
 
 fn reasoning_effort(payload: &Value) -> Option<String> {
     label(&payload["effort"]).or_else(|| label(&payload["reasoning_effort"]))
+}
+
+/// A turn can keep its effort in the collaboration settings instead.
+pub(crate) fn turn_effort(payload: &Value) -> Option<String> {
+    reasoning_effort(payload)
+        .or_else(|| label(&payload["collaboration_mode"]["settings"]["reasoning_effort"]))
+}
+
+pub(crate) fn time(row: &Value) -> Option<DateTime<Local>> {
+    let time = DateTime::parse_from_rfc3339(row["timestamp"].as_str()?).ok()?;
+    Some(time.with_timezone(&Local))
 }
 
 /// Only complaints from the decoder count. A failed disk read or allocation
@@ -284,9 +295,7 @@ impl Log {
                         project = label(&p["cwd"]);
                         model = label(&p["model"]);
                         log.turn_id = label(&p["turn_id"]);
-                        log.reasoning_effort = reasoning_effort(p).or_else(|| {
-                            label(&p["collaboration_mode"]["settings"]["reasoning_effort"])
-                        });
+                        log.reasoning_effort = turn_effort(p);
                         continue;
                     }
                     Some("event_msg") if p["type"].as_str().is_some_and(|t| t != "token_count") => {
@@ -322,10 +331,7 @@ impl Log {
             } else if !bytes.ends_with(b"\n") {
                 obs.issue = Some(Issue::UnfinishedLine);
             } else if let Some(row) = row {
-                obs.time = row["timestamp"]
-                    .as_str()
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|t| t.with_timezone(&Local));
+                obs.time = time(&row);
                 let p = &row["payload"];
                 match row["type"].as_str() {
                     Some("event_msg") if p["type"] == "token_count" => {
@@ -421,8 +427,10 @@ pub fn discover(roots: &[PathBuf], check: impl Fn() -> io::Result<()>) -> io::Re
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(dir)? {
             check()?;
-            let path = entry?.path();
-            let meta = path.symlink_metadata()?;
+            let entry = entry?;
+            // Windows lists these with the name. Asking by path would open every file.
+            let meta = entry.metadata()?;
+            let path = entry.path();
             if is_link(&meta) {
                 continue;
             }

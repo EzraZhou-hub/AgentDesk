@@ -1,4 +1,5 @@
 //! Local scan coordination and persistence. The ledger itself has no database dependency.
+pub mod live;
 mod storage;
 
 use agentdesk_ledger::{Ledger, Log, ReadMode, counterpart, discover};
@@ -254,10 +255,11 @@ impl Request {
                 .context(SourceError)?;
             let (after, current_id) = open_source(path, &roots).context(SourceError)?;
             let after = after.metadata().context(SourceError)?;
-            if id != current_id
-                || before.len() != after.len()
-                || before.modified().ok() != after.modified().ok()
-            {
+            // Codex can append at any time. The part that was read stays valid
+            // and the next refresh picks up the rest.
+            let intact = after.len() > before.len()
+                || (after.len() == before.len() && before.modified().ok() == after.modified().ok());
+            if id != current_id || !intact {
                 return Err(SourceError.into());
             }
             Ok((id, log, mode))

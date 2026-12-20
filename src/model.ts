@@ -94,7 +94,27 @@ export type Result = {
     counts: { full: number; appended: number; unchanged: number; removed: number };
   };
 };
-export type Section = 'overview' | 'events' | 'files';
+export type LiveModel = {
+  model: string | null;
+  reasoning_effort: string | null;
+  state: 'running' | 'stalled' | 'idle';
+  since: string;
+  sessions: number;
+  turn: Totals | null;
+  last: Counts | null;
+  context: number | null;
+};
+export type LiveView = {
+  now: string;
+  finished: number;
+  unreadable: number;
+  today: Totals;
+  recent: Totals;
+  workspaces: { project: string | null; state: LiveModel['state']; models: LiveModel[] }[];
+  chart: { model: string | null; minutes: number[] }[];
+  calls: { time: string; project: string | null; model: string | null; usage: Counts }[];
+};
+export type Section = 'live' | 'overview' | 'events' | 'files';
 export type Dimension = 'project' | 'model' | 'session';
 export type Filters = Partial<Record<Dimension, string | null> & { day: string }>;
 export const labels = { project: '项目', model: '模型', session: '会话', day: '日期' };

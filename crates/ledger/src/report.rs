@@ -4,7 +4,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::{io, path::PathBuf};
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 pub struct Totals {
     pub total: u128,
     pub input: u128,
@@ -25,19 +25,28 @@ impl Default for Totals {
     }
 }
 
+impl From<Usage> for Totals {
+    fn from(usage: Usage) -> Self {
+        let (input, output) = (usage.input_tokens.into(), usage.output_tokens.into());
+        Self {
+            total: input + output,
+            input,
+            output,
+            cached_input: usage.cached_input_tokens.map(u128::from),
+            reasoning_output: usage.reasoning_output_tokens.map(u128::from),
+        }
+    }
+}
+
 impl Totals {
-    fn add(&mut self, diff: Usage) {
-        self.input += u128::from(diff.input_tokens);
-        self.output += u128::from(diff.output_tokens);
+    pub(crate) fn add(&mut self, more: impl Into<Self>) {
+        let more = more.into();
+        let sum = |(a, b): (u128, u128)| a + b;
+        self.input += more.input;
+        self.output += more.output;
         self.total = self.input + self.output;
-        self.cached_input = self
-            .cached_input
-            .zip(diff.cached_input_tokens)
-            .map(|(a, b)| a + u128::from(b));
-        self.reasoning_output = self
-            .reasoning_output
-            .zip(diff.reasoning_output_tokens)
-            .map(|(a, b)| a + u128::from(b));
+        self.cached_input = self.cached_input.zip(more.cached_input).map(sum);
+        self.reasoning_output = self.reasoning_output.zip(more.reasoning_output).map(sum);
     }
 }
 

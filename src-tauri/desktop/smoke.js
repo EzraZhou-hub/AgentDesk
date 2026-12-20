@@ -1,6 +1,7 @@
 window.addEventListener('DOMContentLoaded', () => {
   const timer = setInterval(() => {
-    if (document.querySelector('[data-total="0"]') && document.querySelector('.empty')) {
+    // The ledger and the live view have both answered.
+    if (document.querySelector('.sub') && document.querySelector('.empty')) {
       clearInterval(timer);
       document.title = 'agentdesk-smoke-ok';
     }
