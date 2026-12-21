@@ -1,0 +1,99 @@
+/* Always black, so that it reads the same on top of any window. */
+* { box-sizing: border-box; }
+html, body, #root { height: 100%; margin: 0; overflow: hidden; }
+body {
+  color: #f5f6fa;
+  font: 13px/24px 'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
+  font-variant-numeric: tabular-nums;
+  cursor: default;
+  user-select: none;
+}
+b { font-weight: 600; }
+.fd-icon { flex: none; width: 15px; height: 15px; stroke-width: 1.9; }
+
+/* Island.tsx waits for these .3s before it takes the click area back in. */
+#island {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  overflow: hidden;
+  background: #000;
+  border: 1px solid rgb(255 255 255 / 16%);
+  border-top-color: transparent;
+  border-radius: 0 0 16px 16px;
+  transition: .3s cubic-bezier(.32, .72, 0, 1);
+  transition-property: width, height, transform, border-radius;
+}
+#island.float { border-radius: 16px; border-top-color: rgb(255 255 255 / 16%); }
+#island.up { top: auto; bottom: 0; }
+#island[data-away] { opacity: 0; transition: none; }
+
+#strip, #card {
+  position: absolute;
+  top: -1px;
+  left: 50%;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  will-change: opacity;
+  transition: opacity .15s;
+}
+.up > #strip, .up > #card { top: auto; bottom: -1px; }
+.open > #strip { opacity: 0; pointer-events: none; }
+/* Not quite 0: the browser then paints the card ahead of its first opening. */
+:not(.open) > #card { opacity: .01; pointer-events: none; }
+
+#strip { display: flex; align-items: center; gap: 10px; height: 30px; padding: 0 16px; }
+#strip .name { max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
+#strip .fd-icon { color: #2cb570; stroke-width: 2.4; }
+.dim, [data-state='idle'] { color: #adb2c0; }
+.dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: #606675; }
+.dot[data-state='running'] { background: #2cb570; }
+.dot[data-state='stalled'] { background: #d28e05; }
+.badge { padding: 0 7px; border-radius: 9px; background: #30333c; font-size: 12px; line-height: 18px; }
+
+#card {
+  width: 408px;
+  max-height: calc(100vh - 8px);
+  padding: 10px 16px 12px;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.space { display: flex; align-items: center; gap: 8px; }
+#tools + .space, #tools + section > .space { padding-right: 64px; }
+.space > * { overflow: hidden; text-overflow: ellipsis; }
+.space > b { flex: none; max-width: 180px; }
+.row { display: grid; grid-template-columns: minmax(0, 1fr) 56px 44px 92px; gap: 10px; text-align: right; }
+.row > :first-child { padding-left: 16px; overflow: hidden; text-align: left; text-overflow: ellipsis; }
+.head { color: #8b90a0; font-size: 12px; line-height: 18px; }
+.context { display: grid; grid-template-columns: 48px 1fr; align-items: center; gap: 8px; }
+.context > span { height: 4px; border-radius: 2px; background: #30333c; overflow: hidden; }
+.context i { display: block; height: 100%; background: #51a6ff; }
+footer {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid #2a2c34;
+  color: #adb2c0;
+}
+footer b { color: #f5f6fa; }
+
+#tools { position: absolute; top: 10px; right: 14px; z-index: 1; display: flex; gap: 2px; }
+button {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: #adb2c0;
+  cursor: pointer;
+}
+button:hover { background: #24262d; color: #fff; }
+button[aria-pressed='true'] { color: #51a6ff; }
+
+@media (prefers-reduced-motion: reduce) {
+  #island, #strip, #card { transition: none; }
+}

@@ -34,7 +34,8 @@ export function useLive() {
       } catch (e) {
         if (active) setLive((old) => ({ ...old, error: String(e) }));
       }
-      if (active) timer = window.setTimeout(look, 1000);
+      // On the second, so that a running clock never skips one.
+      if (active) timer = window.setTimeout(look, 1000 - (Date.now() % 1000));
     }
     void look();
     return () => {
@@ -45,14 +46,14 @@ export function useLive() {
   return live;
 }
 
-function elapsed(ms: number) {
+export function elapsed(ms: number) {
   const s = Math.max(0, Math.floor(ms / 1000));
   const two = (n: number) => String(n).padStart(2, '0');
   const tail = two(Math.floor(s / 60) % 60) + ':' + two(s % 60);
   return s < 3600 ? tail : Math.floor(s / 3600) + ':' + tail;
 }
 
-function activity({ state, since, turn }: LiveModel, now: string) {
+export function activity({ state, since, turn }: LiveModel, now: string) {
   const ms = Date.parse(now) - Date.parse(since);
   const minutes = Math.floor(ms / 60000);
   if (state === 'running') return '正在调用 ' + elapsed(ms);

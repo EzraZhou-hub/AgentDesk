@@ -1,6 +1,7 @@
 """Test empty state and isolated synthetic logs in a hidden WebView2 profile."""
 from datetime import date, datetime, timedelta
 import json
+import re
 import tempfile
 import os
 import subprocess
@@ -38,18 +39,19 @@ def write_session():
 class Codex:
     """Writes a log the way Codex does: row by row through one open handle."""
     logs = []
-    def __init__(self, name, model, effort, minutes_ago=0):
+    def __init__(self, name, model, effort, minutes_ago=0, project="Live"):
         self.file = open(sessions / f"{name}.jsonl", "x", encoding="utf8", newline="\n")
         self.logs.append(self.file)
         self.model, self.effort, self.ago, self.total = model, effort, minutes_ago, 0
-        self.row("session_meta", id=name, cwd="D:\\Projects\\Live")
+        self.cwd = "D:\\Projects\\" + project
+        self.row("session_meta", id=name, cwd=self.cwd)
     def row(self, kind, **payload):
         stamp = (datetime.now().astimezone() - timedelta(minutes=self.ago)).isoformat()
         self.file.write(json.dumps({"timestamp": stamp, "type": kind, "payload": payload}) + "\n")
         self.file.flush()
     def start(self):
         self.row("event_msg", type="task_started", turn_id="t", model_context_window=1000)
-        self.row("turn_context", turn_id="t", cwd="D:\\Projects\\Live", model=self.model, effort=self.effort)
+        self.row("turn_context", turn_id="t", cwd=self.cwd, model=self.model, effort=self.effort)
     def call(self, tokens):
         self.total += tokens
         usage = lambda n: {"input_tokens": n, "cached_input_tokens": 0, "output_tokens": 0,
@@ -100,10 +102,18 @@ try:
     port = int(port_file.read_text().splitlines()[0])
     with sync_playwright() as pw:
         browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
-        page = browser.contexts[0].pages[0]
-        page.set_default_timeout(5000)
         errors = []
-        page.on("pageerror", lambda e: errors.append(str(e)))
+        def find(name):
+            for _ in range(100):
+                for page in browser.contexts[0].pages:
+                    if page.url.endswith(name):
+                        page.set_default_timeout(5000)
+                        page.on("pageerror", lambda e: errors.append(str(e)))
+                        return page
+                # Lets Playwright hear about new windows.
+                browser.contexts[0].pages[0].wait_for_timeout(100)
+            raise AssertionError(f"no window shows {name}: {[p.url for p in browser.contexts[0].pages]}")
+        page = find("tauri.localhost/")
         if scale:
             assert page.evaluate("window.devicePixelRatio") == 1.25
             print("WebView2 devicePixelRatio=1.25")
@@ -162,6 +172,56 @@ try:
             spaces.get_by_text("gpt-live").wait_for(state="detached")
             print("live-ok")
 
+        def check_island():
+            """The floating island, in a window that this test never shows."""
+            island = find("island.html")
+            strip, card = island.locator("#strip"), island.locator("#card")
+            says = lambda text: strip.filter(has_text=re.compile(text)).wait_for(state="attached")
+            opened = lambda is_open: island.locator("#island.open").wait_for(
+                state="attached" if is_open else "detached")
+            hover = lambda on: island.mouse.move(400, 10 if on else 419)
+            says("^今日1.90k$")
+            main = Codex("island-main", "gpt-live", "high", minutes_ago=2)
+            main.start()
+            main.ago = 0
+            main.call(100)
+            main.call(400)
+            says(r"^Live500 ?02:0\d$")
+            quick = Codex("island-quick", "gpt-quick", "low", project="Quick")
+            quick.start()
+            says(r"\+1$")
+            hover(True)
+            opened(True)
+            row = card.locator(".row", has_text="gpt-live").all_inner_texts()[0].split("\n")
+            assert row == ["gpt-live 高", "500", "0%", "40%"], row
+            print(row, card.inner_text())
+            hover(False)
+            opened(False)
+            card.locator("[aria-pressed]").evaluate("el=>el.click()")
+            opened(True)
+            island.reload()
+            opened(True)
+            card.locator("[aria-pressed]").evaluate("el=>el.click()")
+            opened(False)
+            # Only turns of a minute or more are worth a word when they end.
+            quick.end()
+            says(r"02:\d\d$")
+            main.end()
+            says(r"^Live本轮500用时02:\d\d$")
+            says("^今日2.40k$")
+            for log in (main, quick):
+                log.file.close()
+            sessions.rename(home / "away")
+            says("读不到日志")
+            (home / "away").rename(sessions)
+            says("^今日2.40k$")
+            for log in (main, quick):
+                Path(log.file.name).unlink()
+            with island.expect_event("close"):
+                card.locator("button").last.evaluate("el=>el.click()")
+            assert json.loads((data / "island.json").read_text())["shown"] is False
+            print("island-ok")
+
         def check_rollback():
             """A rolled back conversation counts in full and shows its evidence."""
             logs = []
@@ -186,6 +246,7 @@ try:
         if auto:
             wait(".sub")
             check_live()
+            check_island()
             check_rollback()
             page.reload()
             overview(700)

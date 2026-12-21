@@ -1,7 +1,12 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod app;
+mod island;
 mod picker;
-use std::{env, fs, path::PathBuf, time::Duration};
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tauri::{
     Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
     menu::MenuBuilder,
@@ -16,9 +21,32 @@ fn restore(app: &tauri::AppHandle) {
     }
 }
 
+/// Take the data folder until the app quits. Another copy would put a second
+/// island on top of the first, so it asks the running one to show itself.
+fn claim(data: &Path) -> io::Result<Option<fs::File>> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(data.join("app.lock"))?;
+    let signal = data.join("show");
+    if matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)) {
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
+        fs::write(signal, "")?;
+        return Ok(None);
+    }
+    // One that came while the last copy was quitting.
+    let _ = fs::remove_file(signal);
+    Ok(Some(lock))
+}
+
 fn install_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let menu = MenuBuilder::new(app)
         .text("open", "打开 AgentDesk")
+        .item(&island::switch(app.handle())?)
         .separator()
         .text("quit", "退出 AgentDesk")
         .build()?;
@@ -29,6 +57,7 @@ fn install_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => restore(app),
+            island::NAME => island::show(app, !app.state::<island::Island>().shown()),
             "quit" => app.exit(0),
             _ => {}
         })
@@ -114,13 +143,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let probe = profile.join(format!(".write-{}", std::process::id()));
     drop(fs::File::create_new(&probe)?);
     fs::remove_file(probe)?;
+    let test = smoke || ui_test;
+    let lock = if test { None } else { claim(&data)? };
+    if lock.is_none() && !test {
+        return Ok(());
+    }
+    let signal = data.join("show");
     tauri::Builder::default()
+        .manage(island::Island::load(&data))
         .manage(app::Desk::new(data, skip_scan || smoke)?)
         .invoke_handler(tauri::generate_handler![
             app::dashboard,
             app::live,
             app::cancel,
-            app::update_source
+            app::update_source,
+            island::island_place,
+            island::island_shape,
+            island::island_drag,
+            island::island_open,
+            island::island_hide
         ])
         .setup(move |application| {
             let mut builder = WebviewWindowBuilder::new(
@@ -148,13 +189,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .on_document_title_changed(|window, title| {
                         if title == "agentdesk-smoke-ok" {
                             println!("agentdesk-smoke-ok");
-                            let _ = window.close();
+                            window.app_handle().exit(0);
                         }
                     });
             }
             let window = builder.build()?;
+            // User interface tests get the island too, but nothing shows it.
+            if !smoke {
+                island::apply(application.handle());
+            }
             if !smoke && !ui_test {
                 install_tray(application)?;
+                let handle = application.handle().clone();
+                std::thread::spawn(move || {
+                    loop {
+                        island::update(&handle);
+                        if fs::remove_file(&signal).is_ok() {
+                            restore(&handle);
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                });
                 let main = window.clone();
                 window.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event
@@ -168,4 +223,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
         .run(tauri::generate_context!("desktop/tauri.conf.json"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_copy_asks_the_first_to_show_itself() {
+        let data = tempfile::tempdir().unwrap();
+        let signal = data.path().join("show");
+        fs::write(&signal, "").unwrap();
+        let first = claim(data.path()).unwrap();
+        assert!(first.is_some() && !signal.exists());
+        assert!(claim(data.path()).unwrap().is_none());
+        assert!(signal.exists());
+        drop(first);
+        assert!(claim(data.path()).unwrap().is_some());
+    }
 }

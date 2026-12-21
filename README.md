@@ -1,8 +1,10 @@
 # AgentDesk
 
-AgentDesk 是一款 Windows x64 桌面应用，在本机只读分析 Codex 会话日志。打开后可以实时看到哪个工作空间正在调用哪个模型、用了多少 Token，也可以查看每天的 Token 用量、输入输出占比和模型分布，按项目、模型或会话查找用量来源，再打开事件核对文件、行号、基线和计数差值。
+AgentDesk 是一款 Windows x64 桌面应用，在本机只读分析 Codex 会话日志。打开后可以实时看到哪个工作空间正在调用哪个模型、用了多少 Token，关掉窗口也能在屏幕顶部的灵动岛看到。还可以查看每天的 Token 用量、输入输出占比和模型分布，按项目、模型或会话查找用量来源，再打开事件核对文件、行号、基线和计数差值。
 
 ![AgentDesk 实时监测，使用合成日志展示](docs/screenshots/live.png)
+
+![AgentDesk 灵动岛的调用中、刚结束和展开三种状态，使用合成日志展示](docs/screenshots/island.png)
 
 ![AgentDesk 用量概览，使用合成日志展示](docs/screenshots/overview.png)
 
@@ -10,7 +12,7 @@ AgentDesk 是一款 Windows x64 桌面应用，在本机只读分析 Codex 会�
 
 ## 安装试用版
 
-源码仓库不包含安装包。已有安装包时，请在装有 WebView2 的 Windows x64 电脑上双击 `AgentDesk-0.1.5-x64-Setup.exe` 并确认安装。升级前请关闭 AgentDesk，安装程序会替换旧版并保留用户数据。安装包未签名，仅供内部试用。卸载时会移除桌面和开始菜单的快捷方式，保留 `%LOCALAPPDATA%\AgentDesk` 中的用户数据。
+源码仓库不包含安装包。已有安装包时，请在装有 WebView2 的 Windows x64 电脑上双击 `AgentDesk-0.1.6-x64-Setup.exe` 并确认安装。升级前请关闭 AgentDesk，安装程序会替换旧版并保留用户数据。安装包未签名，仅供内部试用。卸载时会移除桌面和开始菜单的快捷方式，保留 `%LOCALAPPDATA%\AgentDesk` 中的用户数据。
 
 ## 从源码构建
 
@@ -35,7 +37,11 @@ python scripts/build-msi.py --verify
 
 双击 `target\debug\agentdesk.exe`，默认自动加载当前用户的 Codex 会话并停在「实时监测」，「用量概览」显示近 7 天统计。设置了 `CODEX_HOME` 时只查找该目录下的 `sessions`，否则查找 `%USERPROFILE%\.codex\sessions`。支持用户目录联接，不搜索其他磁盘或归档目录。缺少日志且没有可用缓存时，界面会提示并显示空状态。
 
-- 点击窗口右上角的「×」或按 Alt+F4，AgentDesk 会隐藏到 Windows 系统托盘，继续监测已连接的日志目录。单击托盘图标可恢复窗口。要完全退出或准备升级，请右键点击托盘图标，选择「退出 AgentDesk」。
+- 点击窗口右上角的「×」或按 Alt+F4，AgentDesk 会隐藏到 Windows 系统托盘，继续监测已连接的日志目录。单击托盘图标或再次打开 AgentDesk 可恢复窗口。要完全退出或准备升级，请右键点击托盘图标，选择「退出 AgentDesk」。
+- 「灵动岛」始终显示在其他窗口前面，不会抢走键盘焦点，有全屏程序时自动隐藏。
+  - 有调用时显示工作空间、本轮用量和用时，末尾的「+1」表示另有 1 个空间在调用。没有调用时显示今日用量。满 1 分钟的一轮结束后，用 5 秒显示这一轮的总用量和用时。
+  - 鼠标停留片刻会展开卡片，列出各模型的本轮用量、缓存占比和上下文占用，点图钉可固定展开。单击打开主窗口，按住可拖到别处，位置会记住。
+  - 点卡片上的「×」或在托盘菜单取消「显示灵动岛」可隐藏，再次勾选即可恢复。
 - 「实时监测」每秒检查一次日志，只读新增部分，按工作空间和模型列出正在调用的轮次、本轮用量、最近一次调用和上下文占用。Codex 在每次模型调用结束后才写入用量，所以数字按次更新，不逐字跳动。超过 15 分钟没有新记录的轮次标为「可能已中断」。
 - 停在其他页面时，Codex 每结束一轮，统计会自动更新，两次之间至少相隔 15 秒。实时页的今日用量可能高于概览，因为概览把无法核对的调用放进「待核对」。
 - 「选择日志目录」用于真实日志。程序只读扫描所选目录，未确认的初始用量进入待核对。
@@ -106,7 +112,7 @@ cargo run --locked -- fixtures/rolled-back
 
 ## 测试与验证
 
-`fixtures/` 中的 JSONL 均为合成测试样例，请勿将个人会话日志放入该目录。安装 Python Playwright 并构建桌面开发版后，可运行 `python scripts/check-desktop.py --auto` 和 `python scripts/check-desktop.py --scale-125` 验证界面、启动扫描、实时监测和缩放。
+`fixtures/` 中的 JSONL 均为合成测试样例，请勿将个人会话日志放入该目录。安装 Python Playwright 并构建桌面开发版后，可运行 `python scripts/check-desktop.py --auto` 和 `python scripts/check-desktop.py --scale-125` 验证界面、启动扫描、实时监测、灵动岛和缩放。
 
 本机验证环境为 Windows x64、Rust 1.97 MSVC、VS 2022 C++ 工具链、Windows SDK 和 WebView2 Runtime。下列命令验证命令行和最小 WebView2 窗口。完整桌面端需先构建前端，见上文。以下临时目录设置仅影响当前 PowerShell 会话及其子进程。
 
