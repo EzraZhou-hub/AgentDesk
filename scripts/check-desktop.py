@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -172,6 +172,48 @@ try:
             spaces.get_by_text("gpt-live").wait_for(state="detached")
             print("live-ok")
 
+        def check_settings(island):
+            click('button[title="设置"]')
+            dialog = page.locator("dialog:has(.preferences)")
+            login = dialog.get_by_role("switch", name="开机自启")
+            login.wait_for()
+            page.wait_for_selector('.preferences input[aria-label="开机自启"]:enabled', state="attached")
+            assert not login.is_checked()
+            login.focus()
+            page.keyboard.press("Space")
+            page.wait_for_selector('.preferences input[aria-label="开机自启"]:checked', state="attached")
+            assert (data / "AgentDesk Login.lnk").exists()
+            login.evaluate("el=>el.click()")
+            page.wait_for_selector('.preferences input[aria-label="开机自启"]:enabled:not(:checked)', state="attached")
+            assert not (data / "AgentDesk Login.lnk").exists()
+            for theme in ["dark", "light"]:
+                dialog.get_by_label("外观").select_option(theme)
+                wait(f'html[data-fd-theme="{theme}"]')
+                assert dialog.evaluate("el=>el.scrollWidth<=el.clientWidth")
+                if "--screenshots" in sys.argv:
+                    page.wait_for_timeout(350)
+                    dialog.screenshot(path=shots/f"settings-{theme}.png")
+                if audit:
+                    print(page.evaluate(Path(audit).read_text(encoding="utf8"))["summary"])
+            dialog.get_by_label("收起时的大小").select_option("compact")
+            island.wait_for_selector('#island[data-size=compact]', state="attached")
+            dialog.get_by_label("背景不透明度").select_option("80")
+            expect(island.locator("#island")).to_have_css("background-color", "rgba(0, 0, 0, 0.8)")
+            dialog.get_by_label("本轮结束提示").select_option("10")
+            wait('.preferences fieldset:enabled option[value="10"]:checked')
+            dialog.get_by_label("空闲时显示今日用量").evaluate("el=>el.click()")
+            wait('.preferences fieldset:enabled input[aria-label="空闲时显示今日用量"]:not(:checked)')
+            page.keyboard.press("Escape")
+            page.evaluate("window.dispatchEvent(new Event('open-settings'))")
+            wait('.preferences option[value="10"]:checked')
+            assert not dialog.get_by_label("空闲时显示今日用量").is_checked()
+            dialog.get_by_text("恢复默认设置").evaluate("el=>el.click()")
+            dialog.get_by_text("确认恢复").evaluate("el=>el.click()")
+            island.wait_for_selector('#island[data-size=normal]', state="attached")
+            assert dialog.get_by_label("空闲时显示今日用量").is_checked()
+            page.keyboard.press("Escape")
+            print("settings-ok")
+
         def check_island():
             """The floating island, in a window that this test never shows."""
             island = find("island.html")
@@ -181,6 +223,7 @@ try:
                 state="attached" if is_open else "detached")
             hover = lambda on: island.mouse.move(400, 10 if on else 419)
             says("^今日1.90k$")
+            check_settings(island)
             main = Codex("island-main", "gpt-live", "high", minutes_ago=2)
             main.start()
             main.ago = 0
@@ -220,6 +263,17 @@ try:
             with island.expect_event("close"):
                 card.locator("button").last.evaluate("el=>el.click()")
             assert json.loads((data / "island.json").read_text())["shown"] is False
+            click('button[title="设置"]')
+            toggle = '.preferences input[aria-label="显示灵动岛"]'
+            wait(toggle + ":not(:checked)")
+            click(toggle)
+            wait(toggle + ":checked")
+            restored = find("island.html")
+            restored.wait_for_selector("#island[data-size=normal]", state="attached")
+            with restored.expect_event("close"):
+                click(toggle)
+            wait(toggle + ":not(:checked)")
+            page.keyboard.press("Escape")
             print("island-ok")
 
         def check_rollback():

@@ -43,6 +43,18 @@ pub struct Desk {
     latest: Arc<Mutex<Latest>>,
 }
 impl Desk {
+    /// A hidden island may have its WebView timers throttled. Wake it directly
+    /// from the native monitor when a new turn begins.
+    pub fn running(&self) -> bool {
+        let latest = self.latest.lock().unwrap();
+        latest
+            .result
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .and_then(|view| view["workspaces"].as_array())
+            .is_some_and(|spaces| spaces.iter().any(|space| space["state"] == "running"))
+    }
+
     pub fn new(data: PathBuf, skip_scan: bool) -> std::io::Result<Self> {
         let desk = Self {
             data,
@@ -391,12 +403,16 @@ mod tests {
             }
         };
         wait_for_total(0);
+        assert!(!desk.running());
         let usage = json!({"input_tokens": 42, "output_tokens": 0});
         let row = json!({"timestamp": Local::now().to_rfc3339(), "type": "event_msg",
             "payload": {"type": "token_count", "info": {
                 "total_token_usage": usage, "last_token_usage": usage}}});
-        std::fs::write(root.join("new.jsonl"), format!("{row}\n")).unwrap();
+        let start = json!({"timestamp": Local::now().to_rfc3339(), "type": "event_msg",
+            "payload": {"type": "task_started", "turn_id": "test"}});
+        std::fs::write(root.join("new.jsonl"), format!("{start}\n{row}\n")).unwrap();
         wait_for_total(42);
+        assert!(desk.running());
     }
 
     #[test]

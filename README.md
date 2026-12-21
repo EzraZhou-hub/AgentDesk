@@ -8,11 +8,21 @@ AgentDesk 是一款 Windows x64 桌面应用，在本机只读分析 Codex 会�
 
 ![AgentDesk 用量概览，使用合成日志展示](docs/screenshots/overview.png)
 
-[深色模式预览](docs/screenshots/dark.png) · [使用说明](docs/trial/README.txt) · [试用任务](docs/trial/tasks.md) · [匿名反馈模板](docs/trial/feedback.md)
+[开发路线图](docs/roadmap.md) · [深色模式预览](docs/screenshots/dark.png) · [使用说明](docs/trial/README.txt) · [试用任务](docs/trial/tasks.md) · [匿名反馈模板](docs/trial/feedback.md)
 
 ## 安装试用版
 
-源码仓库不包含安装包。已有安装包时，请在装有 WebView2 的 Windows x64 电脑上双击 `AgentDesk-0.1.6-x64-Setup.exe` 并确认安装。升级前请关闭 AgentDesk，安装程序会替换旧版并保留用户数据。安装包未签名，仅供内部试用。卸载时会移除桌面和开始菜单的快捷方式，保留 `%LOCALAPPDATA%\AgentDesk` 中的用户数据。
+源码仓库不包含安装包。已有安装包时，请在装有 WebView2 的 Windows x64 电脑上双击 `AgentDesk-0.1.7-x64-Setup.exe` 并确认安装。升级前请关闭 AgentDesk，安装程序会替换旧版并保留用户数据。安装包未签名，仅供内部试用。卸载时会移除桌面和开始菜单的快捷方式，保留 `%LOCALAPPDATA%\AgentDesk` 中的用户数据。
+
+## v0.1.7 设置
+
+点击主窗口左下角的「设置」，或右键托盘图标选择「设置…」。修改后自动保存。
+
+[浅色设置面板](docs/screenshots/settings-light.png) · [深色设置面板](docs/screenshots/settings-dark.png)
+
+- **开机自启**默认关闭。开启后，在当前用户的 Windows 启动文件夹创建 `AgentDesk Login.lnk`。登录时使用 `--background` 启动并驻留托盘，手动打开仍会显示主窗口。使用自定义数据目录时沿用该目录。是否启动扫描由「数据源」单独控制。
+- **外观**可选跟随系统、浅色或深色。侧栏的快捷按钮切换为固定主题。
+- **灵动岛**可调整显示开关、空闲显示、收起时的大小、背景不透明度和本轮结束提示时长。关闭空闲显示后，有调用或结束提示时才显示。可拖动定位，也可移回主屏顶部。「恢复默认设置」仅重置灵动岛显示偏好和位置。
 
 ## 从源码构建
 

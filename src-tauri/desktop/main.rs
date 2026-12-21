@@ -2,6 +2,7 @@
 mod app;
 mod island;
 mod picker;
+mod startup;
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
@@ -23,14 +24,20 @@ fn restore(app: &tauri::AppHandle) {
 
 /// Take the data folder until the app quits. Another copy would put a second
 /// island on top of the first, so it asks the running one to show itself.
-fn claim(data: &Path) -> io::Result<Option<fs::File>> {
+fn claim(data: &Path, background: bool) -> io::Result<Option<fs::File>> {
     let lock = fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
         .open(data.join("app.lock"))?;
     let signal = data.join("show");
-    if matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)) {
+    if let Err(e) = lock.try_lock() {
+        if let fs::TryLockError::Error(e) = e {
+            return Err(e);
+        }
+        if background {
+            return Ok(None);
+        }
         unsafe {
             use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
             let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -47,6 +54,7 @@ fn install_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let menu = MenuBuilder::new(app)
         .text("open", "打开 AgentDesk")
         .item(&island::switch(app.handle())?)
+        .text("settings", "设置…")
         .separator()
         .text("quit", "退出 AgentDesk")
         .build()?;
@@ -57,6 +65,12 @@ fn install_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => restore(app),
+            "settings" => {
+                restore(app);
+                if let Some(main) = app.get_webview_window("main") {
+                    let _ = main.eval("window.dispatchEvent(new Event('open-settings'))");
+                }
+            }
             island::NAME => island::show(app, !app.state::<island::Island>().shown()),
             "quit" => app.exit(0),
             _ => {}
@@ -103,9 +117,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut smoke = false;
     let mut skip_scan = false;
     let mut ui_test = false;
+    let mut background = false;
     while let Some(arg) = args.next() {
         if arg == "--data-dir" {
             data = Some(PathBuf::from(args.next().ok_or("缺少数据目录")?));
+        } else if arg == "--background" {
+            background = true;
         } else if arg == "--no-scan" || arg == "--sample" {
             skip_scan = true;
         } else if arg == "--smoke-test" {
@@ -113,12 +130,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } else if cfg!(debug_assertions) && arg == "--ui-test" {
             ui_test = true;
         } else {
-            return Err("agentdesk [--data-dir <目录>] [--no-scan] [--smoke-test]".into());
+            return Err(
+                "agentdesk [--data-dir <目录>] [--background] [--no-scan] [--smoke-test]".into(),
+            );
         }
     }
     if env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some() {
         return Err("检测到 WebView2 数据目录覆盖".into());
     }
+    let custom = data.is_some();
     let data = match data {
         Some(p) => p.canonicalize()?,
         None => {
@@ -144,12 +164,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     drop(fs::File::create_new(&probe)?);
     fs::remove_file(probe)?;
     let test = smoke || ui_test;
-    let lock = if test { None } else { claim(&data)? };
+    let lock = if test {
+        None
+    } else {
+        claim(&data, background)?
+    };
     if lock.is_none() && !test {
         return Ok(());
     }
     let signal = data.join("show");
     tauri::Builder::default()
+        .manage(startup::Startup {
+            test_dir: test.then(|| data.clone()),
+            data_dir: custom.then(|| data.clone()),
+        })
         .manage(island::Island::load(&data))
         .manage(app::Desk::new(data, skip_scan || smoke)?)
         .invoke_handler(tauri::generate_handler![
@@ -157,6 +185,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             app::live,
             app::cancel,
             app::update_source,
+            startup::login_startup,
+            island::island_settings,
             island::island_place,
             island::island_shape,
             island::island_drag,
@@ -173,7 +203,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .data_directory(profile)
             .inner_size(1280., 860.)
             .min_inner_size(770., 600.)
-            .visible(!smoke && !ui_test);
+            .visible(!test && !background);
             if smoke || ui_test {
                 let handle = application.handle().clone();
                 std::thread::spawn(move || {
@@ -234,11 +264,13 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let signal = data.path().join("show");
         fs::write(&signal, "").unwrap();
-        let first = claim(data.path()).unwrap();
+        let first = claim(data.path(), false).unwrap();
         assert!(first.is_some() && !signal.exists());
-        assert!(claim(data.path()).unwrap().is_none());
+        assert!(claim(data.path(), true).unwrap().is_none());
+        assert!(!signal.exists());
+        assert!(claim(data.path(), false).unwrap().is_none());
         assert!(signal.exists());
         drop(first);
-        assert!(claim(data.path()).unwrap().is_some());
+        assert!(claim(data.path(), false).unwrap().is_some());
     }
 }

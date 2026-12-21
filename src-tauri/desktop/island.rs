@@ -55,10 +55,14 @@ struct Spot {
     y: i32,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-struct Settings {
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
     shown: bool,
+    show_idle: bool,
+    notice_seconds: u8,
+    size: Size,
+    opacity: u8,
     /// Where it was dragged to. Until then it is in the top middle of the main screen.
     spot: Option<Spot>,
 }
@@ -67,7 +71,50 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             shown: true,
+            show_idle: true,
+            notice_seconds: 5,
+            size: Size::Normal,
+            opacity: 100,
             spot: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Size {
+    Compact,
+    Normal,
+    Large,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Edit {
+    Shown(bool),
+    ShowIdle(bool),
+    NoticeSeconds(u8),
+    Size(Size),
+    Opacity(u8),
+    Center,
+    Reset,
+}
+
+impl Settings {
+    fn valid(&self) -> bool {
+        matches!(self.notice_seconds, 0 | 3 | 5 | 10 | 15)
+            && matches!(self.opacity, 70 | 80 | 90 | 100)
+    }
+
+    fn edit(&mut self, edit: Edit) {
+        match edit {
+            Edit::Shown(value) => self.shown = value,
+            Edit::ShowIdle(value) => self.show_idle = value,
+            Edit::NoticeSeconds(value) => self.notice_seconds = value,
+            Edit::Size(value) => self.size = value,
+            Edit::Opacity(value) => self.opacity = value,
+            Edit::Center => self.spot = None,
+            Edit::Reset => *self = Self::default(),
         }
     }
 }
@@ -140,6 +187,8 @@ pub struct Island {
     switch: OnceLock<CheckMenuItem<Wry>>,
     /// Until it has a shape the whole window would catch clicks.
     shaped: AtomicBool,
+    idle: AtomicBool,
+    applying: Mutex<()>,
 }
 
 impl Island {
@@ -147,7 +196,8 @@ impl Island {
         let file = data.join("island.json");
         let settings = fs::read(&file)
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .and_then(|b| serde_json::from_slice::<Settings>(&b).ok())
+            .filter(Settings::valid)
             .unwrap_or_default();
         Self {
             profile: data.join("webview"),
@@ -155,6 +205,8 @@ impl Island {
             settings: Mutex::new(settings),
             switch: OnceLock::new(),
             shaped: AtomicBool::new(false),
+            idle: AtomicBool::new(true),
+            applying: Mutex::new(()),
         }
     }
 
@@ -164,8 +216,19 @@ impl Island {
 
     fn change(&self, edit: impl FnOnce(&mut Settings)) -> io::Result<()> {
         let mut settings = self.settings.lock().unwrap();
-        edit(&mut settings);
-        fs::write(&self.file, serde_json::to_vec(&*settings)?)
+        let mut next = *settings;
+        edit(&mut next);
+        if !next.valid() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "灵动岛设置超出范围",
+            ));
+        }
+        let temp = self.file.with_extension("json.tmp");
+        fs::write(&temp, serde_json::to_vec(&next)?)?;
+        fs::rename(temp, &self.file)?;
+        *settings = next;
+        Ok(())
     }
 
     /// The screen the strip belongs on, and where.
@@ -198,6 +261,7 @@ pub fn switch(app: &AppHandle) -> tauri::Result<CheckMenuItem<Wry>> {
 fn open(app: &AppHandle) -> tauri::Result<()> {
     let island = app.state::<Island>();
     island.shaped.store(false, Relaxed);
+    island.idle.store(true, Relaxed);
     let window = WebviewWindowBuilder::new(app, NAME, WebviewUrl::App("island.html".into()))
         .title("AgentDesk 灵动岛")
         .data_directory(island.profile.clone())
@@ -225,13 +289,34 @@ fn open(app: &AppHandle) -> tauri::Result<()> {
 
 /// Turn it on or off for good.
 pub fn show(app: &AppHandle, shown: bool) {
+    if let Err(e) = save(app, Edit::Shown(shown)) {
+        eprintln!("{e}");
+    }
+}
+
+fn save(app: &AppHandle, edit: Edit) -> Result<(), String> {
     let island = app.state::<Island>();
-    // If this cannot be saved, it still holds until the app quits.
-    let _ = island.change(|s| s.shown = shown);
+    let was_shown = island.shown();
+    let saved = island.change(|s| s.edit(edit));
+    let shown = island.shown();
     if let Some(switch) = island.switch.get() {
         let _ = switch.set_checked(shown);
     }
-    apply(app);
+    if shown != was_shown {
+        apply(app);
+    }
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.eval("window.dispatchEvent(new Event('island-changed'))");
+    }
+    saved.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn island_settings(app: AppHandle, edit: Option<Edit>) -> Result<Settings, String> {
+    if let Some(edit) = edit {
+        save(&app, edit)?;
+    }
+    Ok(*app.state::<Island>().settings.lock().unwrap())
 }
 
 /// Make the window if it is on. Off leaves none behind.
@@ -239,7 +324,9 @@ pub fn apply(app: &AppHandle) {
     let app = app.clone();
     // A web view made inside an event handler would wait for that handler forever.
     thread::spawn(move || {
-        let shown = app.state::<Island>().shown();
+        let island = app.state::<Island>();
+        let _lock = island.applying.lock().unwrap();
+        let shown = island.shown();
         let done = match app.get_webview_window(NAME) {
             None if shown => open(&app),
             Some(window) if !shown => window.destroy(),
@@ -258,7 +345,14 @@ pub fn update(app: &AppHandle) {
     let Some(hwnd) = window.and_then(|w| w.hwnd().ok()) else {
         return;
     };
-    let show = app.state::<Island>().shaped.load(Relaxed) && !full_screen();
+    let island = app.state::<Island>();
+    let prefs = *island.settings.lock().unwrap();
+    let show = prefs.shown
+        && island.shaped.load(Relaxed)
+        && (prefs.show_idle
+            || !island.idle.load(Relaxed)
+            || app.state::<crate::app::Desk>().running())
+        && !full_screen();
     unsafe {
         if IsWindowVisible(hwnd).as_bool() != show {
             let change = if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
@@ -297,6 +391,7 @@ fn put(hwnd: HWND, (x, y): (i32, i32)) {
 /// What the page needs to know to open the card on the screen.
 #[derive(Serialize)]
 pub struct Place {
+    settings: Settings,
     /// Held by the top edge of the screen.
     docked: bool,
     up: bool,
@@ -308,7 +403,12 @@ pub struct Place {
 /// Put the window where the strip belongs. The page asks once a second, so a
 /// new resolution or a lost screen sorts itself out.
 #[tauri::command]
-pub fn island_place(window: WebviewWindow, island: State<'_, Island>) -> Result<Place, String> {
+pub fn island_place(
+    window: WebviewWindow,
+    island: State<'_, Island>,
+    idle: bool,
+) -> Result<Place, String> {
+    island.idle.store(idle, Relaxed);
     let (screen, spot) = island.locate();
     let up = screen.upwards(spot);
     put(
@@ -316,6 +416,7 @@ pub fn island_place(window: WebviewWindow, island: State<'_, Island>) -> Result<
         screen.corner(spot, up),
     );
     Ok(Place {
+        settings: *island.settings.lock().unwrap(),
         docked: spot.y == screen.area.top,
         up,
         left: f64::from(spot.x - screen.area.left) / screen.scale,
@@ -400,8 +501,9 @@ pub async fn island_drag(
             sleep(Duration::from_millis(6));
         }
         if moved {
-            // If this cannot be saved, it still holds until the app quits.
-            let _ = island.change(|s| s.spot = Some(spot));
+            island
+                .change(|s| s.spot = Some(spot))
+                .map_err(|e| e.to_string())?;
         }
         Ok(Drag {
             moved,
@@ -458,6 +560,41 @@ mod tests {
         assert_eq!((load().shown, load().spot), (false, None));
         fs::write(&file, r#"{"sho"#).unwrap();
         assert_eq!(load(), Settings::default());
+    }
+
+    #[test]
+    fn preferences_keep_legacy_position_and_reject_invalid_edits() {
+        let data = tempfile::tempdir().unwrap();
+        let file = data.path().join("island.json");
+        fs::write(&file, r#"{"shown":false,"spot":{"x":120,"y":80}}"#).unwrap();
+        let island = Island::load(data.path());
+        let change = |edit| island.change(|s| s.edit(edit));
+        change(Edit::ShowIdle(false)).unwrap();
+        change(Edit::Size(Size::Compact)).unwrap();
+        change(Edit::NoticeSeconds(10)).unwrap();
+        assert!(change(Edit::Opacity(1)).is_err());
+        let saved = Island::load(data.path()).settings.into_inner().unwrap();
+        assert_eq!(
+            saved,
+            Settings {
+                shown: false,
+                show_idle: false,
+                size: Size::Compact,
+                notice_seconds: 10,
+                opacity: 100,
+                spot: Some(spot(120, 80))
+            }
+        );
+        change(Edit::Center).unwrap();
+        assert!(island.settings.lock().unwrap().spot.is_none());
+        change(Edit::Reset).unwrap();
+        assert_eq!(
+            Island::load(data.path()).settings.into_inner().unwrap(),
+            Settings::default()
+        );
+        fs::create_dir(file.with_extension("json.tmp")).unwrap();
+        assert!(change(Edit::Shown(false)).is_err());
+        assert!(island.shown());
     }
 
     #[test]

@@ -43,6 +43,8 @@ b { font-weight: 600; }
 :not(.open) > #card { opacity: .01; pointer-events: none; }
 
 #strip { display: flex; align-items: center; gap: 10px; height: 30px; padding: 0 16px; }
+#island[data-size="compact"] #strip { font-size: 12px; gap: 7px; padding-inline: 11px; }
+#island[data-size="large"] #strip { font-size: 15px; gap: 12px; padding-inline: 20px; }
 #strip .name { max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
 #strip .fd-icon { color: #2cb570; stroke-width: 2.4; }
 .dim, [data-state='idle'] { color: #adb2c0; }

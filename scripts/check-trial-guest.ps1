@@ -4,7 +4,7 @@ if ($env:USERNAME -ne 'WDAGUtilityAccount') { throw 'Requires Windows Sandbox' }
 $source = Join-Path $env:TEMP 'trial'
 Copy-Item -LiteralPath 'C:\Input' -Destination $source -Recurse
 $output = 'C:\Results'
-$setup = Join-Path $source 'AgentDesk-0.1.6-x64-Setup.exe'
+$setup = Join-Path $source 'AgentDesk-0.1.7-x64-Setup.exe'
 $desktop = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'AgentDesk.lnk'
 $install = Join-Path $env:LOCALAPPDATA 'Programs\AgentDesk'
 $profile = Join-Path $env:LOCALAPPDATA 'AgentDesk'
@@ -55,7 +55,7 @@ try {
     } finally {
         $apps = @(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
             'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' |
-            Where-Object { $_.DisplayName -eq 'AgentDesk' -and $_.DisplayVersion -eq '0.1.6' })
+            Where-Object { $_.DisplayName -eq 'AgentDesk' -and $_.DisplayVersion -eq '0.1.7' })
         Assert-Trial ($apps.Count -eq 1) 'single installed version'
         $product = ([guid]$apps[0].PSChildName).ToString('B')
         $status = Invoke-TrialProcess 'msiexec.exe' "/x $product /qn /norestart /L*v $source\remove.log"

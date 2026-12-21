@@ -6,14 +6,15 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import { Icon } from './Charts';
 import { activity, elapsed, useLive } from './Live';
 import { type LiveView, effortLabel, leaf } from './model';
+import type { IslandSettings } from './Settings';
 
 /** Size of the window, as in island.rs. */
 const WIDTH = 800;
 const HEIGHT = 420;
 
-type Place = { docked: boolean; up: boolean; left: number; right: number };
+type Place = { docked: boolean; up: boolean; left: number; right: number; settings: IslandSettings };
 type Rect = [x: number, y: number, width: number, height: number];
-type Notice = { name: string; total?: number; ms: number };
+type Notice = { name: string; total?: number; ms: number; at: number };
 
 const digits = new Intl.NumberFormat('en', {
   notation: 'compact', minimumSignificantDigits: 3, maximumSignificantDigits: 3,
@@ -28,7 +29,7 @@ const percent = (part?: number | null, all = 1) =>
 const since = (time: string) => elapsed(Date.now() - Date.parse(time));
 
 /** A turn of a minute or more is worth a word when it ends. */
-function useNotice(view?: LiveView | null) {
+function useNotice(seconds: number, view?: LiveView | null) {
   const running = useRef(new Map<string, string>());
   const [notice, setNotice] = useState<Notice>();
   useEffect(() => {
@@ -40,15 +41,18 @@ function useNotice(view?: LiveView | null) {
         if (!i && m.state === 'running') next.set(key, m.since);
         const start = running.current.get(key);
         const ms = start ? Date.parse(m.since) - Date.parse(start) : 0;
-        if (m.state === 'idle' && ms >= 60000) setNotice({ name: leaf(project), total: m.turn?.total, ms });
+        if (seconds && m.state === 'idle' && ms >= 60000) {
+          setNotice({ name: leaf(project), total: m.turn?.total, ms, at: Date.now() });
+        }
       });
     }
     running.current = next;
-  }, [view]);
+  }, [view, seconds]);
   useEffect(() => {
-    const timer = setTimeout(() => setNotice(undefined), 5000);
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(undefined), notice.at + seconds * 1000 - Date.now());
     return () => clearTimeout(timer);
-  }, [notice]);
+  }, [notice, seconds]);
   return notice;
 }
 
@@ -181,17 +185,26 @@ function Card({ view }: { view?: LiveView | null }) {
 function Island() {
   const live = useLive();
   const { view, error } = live;
-  const notice = useNotice(view);
+  const [place, setPlace] = useState<Place>();
+  const prefs = place?.settings;
+  const notice = useNotice(prefs?.noticeSeconds ?? 5, view);
+  const idle = !notice && !view?.workspaces.some((w) => w.state === 'running');
   const [over, setOver] = useState(false);
   const [pinned, setPinned] = useState(() => localStorage.islandPinned === 'on');
-  const [place, setPlace] = useState<Place>();
   const [away, setAway] = useState(false);
   const { shell, strip, card } = useShape(over || pinned, place);
   const held = useRef(false);
   const timer = useRef(0);
   useEffect(() => {
-    if (!held.current) void invoke<Place>('island_place').then(setPlace);
-  }, [live]);
+    function syncPin(e: StorageEvent) {
+      if (e.key === 'islandPinned') setPinned(e.newValue === 'on');
+    }
+    window.addEventListener('storage', syncPin);
+    return () => window.removeEventListener('storage', syncPin);
+  }, []);
+  useEffect(() => {
+    if (!held.current) void invoke<Place>('island_place', { idle }).then(setPlace);
+  }, [live, idle]);
 
   /** Passing over it does nothing. Resting on it does. */
   function aim(to: boolean, wait: number) {
@@ -213,7 +226,7 @@ function Island() {
       await new Promise((painted) => requestAnimationFrame(() => requestAnimationFrame(painted)));
       setTimeout(() => setAway(false), 60);
     }
-    setPlace(await invoke<Place>('island_place'));
+    setPlace(await invoke<Place>('island_place', { idle }));
     // Nobody listened for the pointer leaving while the button was down.
     setOver(shell.current!.matches(':hover'));
   }
@@ -224,6 +237,8 @@ function Island() {
   return (
     <div
       id="island"
+      data-size={prefs?.size}
+      style={{ backgroundColor: 'rgb(0 0 0 / ' + (prefs?.opacity ?? 100) + '%)' }}
       ref={shell}
       data-away={away || undefined}
       onPointerEnter={() => aim(true, 200)}

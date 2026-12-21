@@ -120,6 +120,7 @@ def build(tmp, package):
             ("Programs", "LocalAppDataFolder", "Programs"),
             ("INSTALLDIR", "Programs", "AGENTD~1|AgentDesk"),
             ("ProgramMenuFolder", "TARGETDIR", "."),
+            ("StartupFolder", "TARGETDIR", "."),
             ("DesktopFolder", "TARGETDIR", "."),
         ])
         table("Component", "Component ComponentId Directory_ Attributes Condition KeyPath",
@@ -147,8 +148,12 @@ def build(tmp, package):
                   ("Desktop", "DesktopFolder", "AGENTD~1|AgentDesk", "App", "[#Program]",
                    "", "AgentDesk", "", "", "", 1, "INSTALLDIR")
               ])
+        # Preserve the optional login shortcut when a major upgrade removes the old MSI.
+        table("CustomAction", "Action Type Source Target", "s72 i2 S72 S255", "Action",
+              [("CleanupLogin", 51, "LoginDir", "[StartupFolder]")])
         table("RemoveFile", "FileKey Component_ FileName DirProperty InstallMode", "s72 s72 L255 s72 i2",
-              "FileKey", [("AppFolder", "App", "", "INSTALLDIR", 2)])
+              "FileKey", [("AppFolder", "App", "", "INSTALLDIR", 2),
+                          ("LoginLink", "App", "ADLOGIN.LNK|AgentDesk Login.lnk", "LoginDir", 2)])
         actions = [
             ("FindRelatedProducts", 25),
             ("LaunchConditions", 100), ("CostInitialize", 800), ("FileCost", 900), ("CostFinalize", 1000),
@@ -164,7 +169,8 @@ def build(tmp, package):
               [("Installed OR VersionNT64", "AgentDesk requires 64-bit Windows."),
                ("Installed OR NOT NEWERAGENTDESK", "A newer version of AgentDesk is already installed.")])
         table("InstallExecuteSequence", "Action Condition Sequence", "s72 S255 I2", "Action",
-              [(action, "", seq) for action, seq in actions])
+              [(action, "", seq) for action, seq in actions] +
+              [("CleanupLogin", 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE', 3400)])
         view = handle()
         call("MsiDatabaseOpenViewW", db, "INSERT INTO `_Streams` (`Name`,`Data`) VALUES (?, ?)", c.byref(view))
         rec = msi.MsiCreateRecord(2)

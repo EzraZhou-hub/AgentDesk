@@ -9,6 +9,7 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import { Icon, Models, Spark, Trend } from './Charts';
 import { Events, Evidence, Files, Modal } from './Details';
 import { LivePage, useLive } from './Live';
+import { Settings, type Theme } from './Settings';
 import {
   type Dimension,
   type Filters,
@@ -183,11 +184,13 @@ function Ranking({ report, pick }: { report: Report; pick: (k: Dimension, n: str
 }
 
 function App() {
-  const [dark, setDark] = useState(() =>
-    localStorage.theme
-      ? localStorage.theme === 'dark'
-      : matchMedia('(prefers-color-scheme: dark)').matches,
+  const [settings, setSettings] = useState(false);
+  const [theme, setTheme] = useState<Theme>(() =>
+    ['dark', 'light'].includes(localStorage.theme) ? localStorage.theme : 'system',
   );
+  const system = useMemo(() => matchMedia('(prefers-color-scheme: dark)'), []);
+  const [systemDark, setSystemDark] = useState(system.matches);
+  const dark = theme === 'system' ? systemDark : theme === 'dark';
   const [section, setSection] = useState<Section>('live');
   const [range, setRange] = useState(7);
   const [end, setEnd] = useState(() => date(new Date()));
@@ -227,8 +230,18 @@ function App() {
   }, [section, busy, turns]);
   useLayoutEffect(() => {
     document.documentElement.dataset.fdTheme = dark ? 'dark' : 'light';
-    localStorage.theme = dark ? 'dark' : 'light';
-  }, [dark]);
+    localStorage.theme = theme;
+  }, [dark, theme]);
+  useEffect(() => {
+    const sync = () => setSystemDark(system.matches);
+    const open = () => setSettings(true);
+    system.addEventListener('change', sync);
+    window.addEventListener('open-settings', open);
+    return () => {
+      system.removeEventListener('change', sync);
+      window.removeEventListener('open-settings', open);
+    };
+  }, [system]);
   useEffect(() => {
     void update(autoStart ? 'startup' : 'reset');
   }, []);
@@ -374,9 +387,13 @@ function App() {
           </button>
         </section>
         <div className="sideBottom">
-          <button title={dark ? '浅色模式' : '深色模式'} onClick={() => setDark(!dark)}>
+          <button title={dark ? '浅色模式' : '深色模式'} onClick={() => setTheme(dark ? 'light' : 'dark')}>
             <Icon id={dark ? 'sun' : 'moon'} />
             <span>{dark ? '浅色模式' : '深色模式'}</span>
+          </button>
+          <button title="设置" aria-label="设置" onClick={() => setSettings(true)}>
+            <Icon id="gear" />
+            <span>设置</span>
           </button>
           <div title="仅在本机处理">
             <Icon id="lock" />
@@ -679,6 +696,7 @@ function App() {
         )}
         {section !== 'live' && !r && !error && !busy && <p role="status">正在加载账本…</p>}
       </main>
+      {settings && <Settings theme={theme} setTheme={setTheme} close={() => setSettings(false)} />}
       {event && <Evidence e={event} close={() => setEvent(undefined)} />}
       {confirm && (
         <Modal title="清空全部统计缓存？" close={() => setConfirm(false)}>
