@@ -46,6 +46,8 @@ const metrics: [keyof Counts, string][] = [
   ['reasoning_output_tokens', '推理输出'],
   ['total_tokens', '原始总量'],
 ];
+const place = (file: string | null, line: number) =>
+  (file ? path(file) + ' · ' : '') + '第 ' + line + ' 行';
 export function Evidence({ e, close }: { e: Row; close: () => void }) {
   return (
     <Modal title="事件核对" close={close}>
@@ -60,8 +62,15 @@ export function Evidence({ e, close }: { e: Row; close: () => void }) {
           ['模型', e.model],
           ['思考强度', effortLabel(e.reasoning_effort, true)],
           ['会话', e.session],
-          ['来源', path(e.file) + ' · 第 ' + e.line + ' 行'],
-          ['基线', e.baseline_line ? '第 ' + e.baseline_line + ' 行' : e.baseline ? '样例声明' : '未知'],
+          ['来源', place(e.file, e.line)],
+          [
+            '基线',
+            e.baseline_line
+              ? place(e.baseline_file, e.baseline_line)
+              : e.baseline
+                ? '样例声明'
+                : '未知',
+          ],
         ].map(([k, v]) => (
           <div key={k}>
             <dt>{k}</dt>

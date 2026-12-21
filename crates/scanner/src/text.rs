@@ -157,7 +157,13 @@ pub fn write_report(out: &mut impl Write, report: &Report) -> io::Result<()> {
             e.line
         )?;
         if let Some(line) = e.baseline_line {
-            write!(out, "  基线第 {line} 行")?;
+            match &e.baseline_file {
+                Some(file) => {
+                    let file = safe(&file.to_string_lossy());
+                    write!(out, "  基线 {file} 第 {line} 行")?;
+                }
+                None => write!(out, "  基线第 {line} 行")?,
+            }
         }
         if let Some(d) = e.delta {
             write!(

@@ -25,8 +25,28 @@ pub struct Log {
     pub(crate) session: Option<String>,
     pub(crate) parent: Option<String>,
     pub(crate) baseline: Option<Usage>,
+    pub(crate) continues: Option<Position>,
+    /// Found by comparing the logs of a session, so it is never cached.
+    #[serde(skip)]
+    pub(crate) start: Option<Start>,
     pub(crate) invalid_meta: bool,
     pub(crate) observations: Vec<Observation>,
+}
+
+/// Where a log goes on from after a conversation was rolled back. Codex calls
+/// the first field a thread, but means the id in the file name of that log.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Position {
+    #[serde(rename = "thread_id")]
+    pub(crate) log: String,
+    #[serde(rename = "end_byte_offset")]
+    pub(crate) end: u64,
+}
+
+/// The record in an earlier log that holds the running total at that position.
+pub(crate) struct Start {
+    pub(crate) file: PathBuf,
+    pub(crate) record: Observation,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -56,11 +76,13 @@ impl Issue {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Observation {
     // Includes context, metadata and every intervening byte, not just counts.
     pub(crate) prefix: blake3::Hash,
     pub(crate) line: usize,
+    /// Byte offset right after the row.
+    pub(crate) end: u64,
     pub(crate) time: Option<DateTime<Local>>,
     pub(crate) project: Option<String>,
     pub(crate) model: Option<String>,
@@ -132,6 +154,21 @@ impl Log {
     }
     pub fn offset(&self) -> u64 {
         self.offset
+    }
+    /// The id Codex gave this log. The first log of a session shares the id of
+    /// the session. Every later one adds its own to the file name.
+    pub(crate) fn id(&self) -> Option<&str> {
+        let name = self.path.file_name()?.to_str()?;
+        let name = name.strip_suffix(".zst").unwrap_or(name);
+        let name = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
+        let session = self.session.as_deref()?;
+        // The ids follow a time such as 2026-12-10T09-00-00 and a hyphen.
+        match name.get(20..)?.strip_prefix(session)? {
+            "" => Some(session),
+            own => own.strip_prefix('_').filter(|id| {
+                id.len() == 36 && id.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())
+            }),
+        }
     }
     /// The archive could not be decoded to its end. Earlier rows are usable.
     pub(crate) fn damaged(&self) -> bool {
@@ -280,6 +317,7 @@ impl Log {
                         log.parent = label(&p["forked_from_id"]);
                         log.invalid_meta |= log.session.is_none()
                             || (!p["forked_from_id"].is_null() && log.parent.is_none());
+                        log.continues = serde_json::from_value(p["history_base"].clone()).ok();
                         project = label(&p["cwd"]);
                         model = None;
                         log.turn_id = None;
@@ -318,6 +356,7 @@ impl Log {
             let mut obs = Observation {
                 prefix: hash.finalize(),
                 line,
+                end: log.bytes,
                 time: None,
                 project: project.clone(),
                 model: model.clone(),

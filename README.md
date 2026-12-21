@@ -39,6 +39,7 @@ python scripts/build-msi.py --verify
 - 停在其他页面时，Codex 每结束一轮，统计会自动更新，两次之间至少相隔 15 秒。实时页的今日用量可能高于概览，因为概览把无法核对的调用放进「待核对」。
 - 「选择日志目录」用于真实日志。程序只读扫描所选目录，未确认的初始用量进入待核对。
 - Codex 压缩旧会话生成的 `.jsonl.zst` 也会统计，边解压边读取，不改动原文件。同名的两种日志并存时只计未压缩的一份，压缩包损坏或不完整时界面会提示，并只统计能读出的部分。
+- 回退对话后，Codex 会为同一会话另建一份日志，开头写明接着哪一份的哪个位置。AgentDesk 用该位置的累计值作基线，几份日志都计入。被回退的调用也计入，因为用量已经产生。时间交错或接不上的日志放进「待核对」，不影响同一会话的其他日志。
 - 「模型分布」和「用量排行 → 模型」列出筛选范围内已纳入用量的思考强度。打开「事件明细」可查看每轮的档位和日志原值，例如高（high）。未记录时显示“未知”，不会根据推理输出 Token 数推算。
 - 在「数据源」可点击「自动识别 Codex」重新扫描，或关闭「启动时自动识别并读取本机 Codex 会话」。手动选择其他目录只对本次运行生效。
 - 运行 `.\target\debug\agentdesk.exe --no-scan` 可跳过启动扫描。桌面程序不内置演示数据，清空缓存后显示空状态。开发用的 `fixtures` 仅供测试和命令行复验使用。
@@ -94,8 +95,10 @@ $r.events | Format-Table session, line, baseline_line, status, rule, counted_tot
 cargo run --locked -- --synthetic --day 2026-12-15 fixtures/minimal
 cargo run --locked -- --synthetic fixtures/fork
 cargo run --locked -- fixtures/mixed
+cargo run --locked -- fixtures/rolled-back
 ```
 
+- `fixtures/rolled-back` 是回退过一次的会话，预期确认 **2,150**。第二份日志第一次调用计入 300，基线在第一份第 4 行。
 - 仅对本仓库合成样例使用 `--synthetic`。常规模式忽略测试基线，首次观测保留为待核对。
 - `--day today` 使用系统本地日期。`--days 7` 或 `--days 30` 以指定日期为最后一天，默认截至今天。省略两项时统计全部日期。可传多个目录，独立样例请分开复算。
 - 程序向终端输出本机路径、会话标识和统计数据，请勿直接分享完整报告。统计结果不代表费用或订阅额度。

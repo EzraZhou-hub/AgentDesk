@@ -275,6 +275,27 @@ fn cli_periods_filters_and_text_output_match_the_same_ledger() {
 }
 
 #[test]
+fn cli_names_the_log_that_holds_the_baseline() {
+    let output = Command::new(env!("CARGO_BIN_EXE_agentdesk-ledger"))
+        .arg("--text")
+        .arg(fixture("rolled-back"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("确认用量  2150"));
+    let evidence: Vec<_> = text.lines().filter(|l| l.contains("基线")).collect();
+    let [_, _, _, elsewhere, own] = evidence.as_slice() else {
+        panic!("{evidence:?}");
+    };
+    assert!(
+        elsewhere.contains("00000000000a.jsonl 第 4 行"),
+        "{elsewhere}"
+    );
+    assert!(own.contains("基线第 3 行"), "{own}");
+}
+
+#[test]
 fn cli_rejects_conflicting_and_invalid_flags() {
     for args in [
         &["--days", "0"][..],

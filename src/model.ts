@@ -48,6 +48,7 @@ export type Row = {
   rule: string;
   counted_total: number | null;
   baseline_line: number | null;
+  baseline_file: string | null;
   cumulative: Counts | null;
   baseline: Counts | null;
   last: Counts | null;

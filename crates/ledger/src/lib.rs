@@ -109,6 +109,8 @@ pub struct Event {
     pub last: Option<Usage>,
     pub baseline: Option<Usage>,
     pub baseline_line: Option<usize>,
+    /// Set while the baseline is in an earlier log of the session.
+    pub baseline_file: Option<PathBuf>,
     pub counted_total: Option<u64>,
     pub delta: Option<Usage>,
     pub status: Status,
@@ -162,10 +164,11 @@ fn classify_delta(
 // Establish the sequence before applying any date filter. A conflict with a
 // single-turn value does not invalidate the raw cumulative snapshot itself.
 fn account(log: &Log, block: Option<&'static str>, events: &mut Vec<Event>) -> Option<Usage> {
-    let mut base = log.baseline;
-    let mut previous: Option<&Observation> = None;
+    let mut elsewhere = log.start.as_ref().map(|start| &start.file);
+    let mut previous = log.start.as_ref().map(|start| &start.record);
+    let mut base = previous.map_or(log.baseline, |p| p.cumulative);
     let mut high_water = base;
-    let mut last_confirmed: Option<Usage> = None;
+    let mut last_confirmed = previous.and_then(|p| p.last);
     let mut frozen = block;
     let mut clean = block.is_none();
     for obs in &log.observations {
@@ -183,6 +186,7 @@ fn account(log: &Log, block: Option<&'static str>, events: &mut Vec<Event>) -> O
             last: obs.last,
             baseline: base,
             baseline_line: base.and(previous).map(|p| p.line),
+            baseline_file: base.and(elsewhere).cloned(),
             counted_total: None,
             delta: None,
             status: Status::Review,
@@ -192,6 +196,7 @@ fn account(log: &Log, block: Option<&'static str>, events: &mut Vec<Event>) -> O
             event.rule = "unverified_usage_record";
             event.baseline = None;
             event.baseline_line = None;
+            event.baseline_file = None;
             events.push(event);
             continue;
         }
@@ -231,6 +236,7 @@ fn account(log: &Log, block: Option<&'static str>, events: &mut Vec<Event>) -> O
         }
         clean &= event.status != Status::Review;
         previous = Some(obs);
+        elsewhere = None;
         events.push(event);
     }
     base.filter(|_| clean && !log.observations.is_empty())

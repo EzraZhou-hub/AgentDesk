@@ -494,6 +494,91 @@ fn damaged_copy_does_not_dispute_the_intact_log() {
     assert_eq!(lost["line"], 6);
 }
 
+/// Two logs of one conversation. The second goes on after the first two calls.
+const ORIGINAL: &str = "rollout-2026-12-15T10-00-00-019b0000-0000-7000-8000-00000000000a.jsonl";
+const RESUMED: &str = "rollout-2026-12-15T10-10-00-019b0000-0000-7000-8000-00000000000a_019b0000-0000-7000-8000-00000000000b.jsonl";
+
+fn rolled_back(name: &str) -> Vec<u8> {
+    fixture(&format!("rolled-back/{name}"))
+}
+
+/// The rule and the counted tokens of every record, in log order.
+fn rows(c: &Case) -> Vec<(String, Option<u64>)> {
+    let report = result(&c.verify().ledger);
+    let events = report["events"].as_array().unwrap().iter();
+    events
+        .map(|e| {
+            let rule = e["rule"].as_str().unwrap().to_owned();
+            (rule, e["counted_total"].as_u64())
+        })
+        .collect()
+}
+
+fn expect<const N: usize>(rows: [(&str, Option<u64>); N]) -> Vec<(String, Option<u64>)> {
+    rows.map(|(rule, n)| (rule.to_owned(), n)).into()
+}
+
+#[test]
+fn a_rolled_back_conversation_counts_the_same_in_any_form() {
+    let c = Case::new();
+    let path = |name: &str| c.root.join(name);
+    let whole = expect([
+        ("missing_baseline", None),
+        ("cumulative_delta", Some(600)),
+        ("cumulative_delta", Some(800)),
+        ("cumulative_delta", Some(300)),
+        ("cumulative_delta", Some(450)),
+    ]);
+    // The second log grows between two scans.
+    let resumed = rolled_back(RESUMED);
+    let begun = resumed.split_inclusive(|b| *b == b'\n').take(3).flatten();
+    fs::write(path(ORIGINAL), rolled_back(ORIGINAL)).unwrap();
+    fs::write(path(RESUMED), begun.copied().collect::<Vec<_>>()).unwrap();
+    assert_eq!(rows(&c), whole[..4]);
+    fs::write(path(RESUMED), &resumed).unwrap();
+    assert_eq!(rows(&c), whole);
+    // Codex compresses each log once it has been idle for a while.
+    for name in [ORIGINAL, RESUMED] {
+        fs::write(path(&format!("{name}.zst")), pack(&rolled_back(name))).unwrap();
+        fs::remove_file(path(name)).unwrap();
+        assert_eq!(rows(&c), whole);
+    }
+}
+
+#[test]
+fn a_damaged_first_log_only_matters_before_the_position() {
+    let c = Case::new();
+    let original = rolled_back(ORIGINAL);
+    let archive = c.root.join(format!("{ORIGINAL}.zst"));
+    fs::write(c.root.join(RESUMED), rolled_back(RESUMED)).unwrap();
+    let keep = |lines: usize| {
+        let kept = original.split_inclusive(|b| *b == b'\n').take(lines);
+        kept.map(<[u8]>::len).sum::<usize>() + 10
+    };
+    fs::write(&archive, cut(&original, keep(4))).unwrap();
+    assert_eq!(
+        rows(&c),
+        expect([
+            ("missing_baseline", None),
+            ("cumulative_delta", Some(600)),
+            ("damaged_archive", None),
+            ("cumulative_delta", Some(300)),
+            ("cumulative_delta", Some(450)),
+        ])
+    );
+    // The total at the position is lost with the second call.
+    fs::write(&archive, cut(&original, keep(3))).unwrap();
+    assert_eq!(
+        rows(&c),
+        expect([
+            ("missing_baseline", None),
+            ("damaged_archive", None),
+            ("missing_baseline", None),
+            ("cumulative_delta", Some(450)),
+        ])
+    );
+}
+
 #[test]
 fn a_log_that_codex_is_still_writing_is_not_a_failed_source() {
     let c = Case::new();

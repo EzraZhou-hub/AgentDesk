@@ -160,9 +160,32 @@ try:
                 Path(log.name).unlink()
             spaces.get_by_text("gpt-live").wait_for(state="detached")
             print("live-ok")
+
+        def check_rollback():
+            """A rolled back conversation counts in full and shows its evidence."""
+            logs = []
+            for file in (root / "fixtures/rolled-back").glob("*.jsonl"):
+                logs.append(sessions / file.name)
+                # The second log names a byte position in the first one.
+                today = date.today().isoformat().encode()
+                logs[-1].write_bytes(file.read_bytes().replace(b"2026-12-15", today))
+            click('nav [title="用量概览"]')
+            click('[aria-label="刷新"]')
+            overview(2850)
+            click('nav [title="事件明细"]')
+            page.locator(".eventRow.item", has=page.get_by_text("300", exact=True)).evaluate("el=>el.click()")
+            wait("dialog[open]")
+            assert "00000000000a.jsonl · 第 4 行" in page.locator("dialog").inner_text()
+            if "--screenshots" in sys.argv:
+                page.screenshot(path=shots/"rollback.png")
+            page.keyboard.press("Escape")
+            for log in logs:
+                log.unlink()
+            print("rollback-ok")
         if auto:
             wait(".sub")
             check_live()
+            check_rollback()
             page.reload()
             overview(700)
             assert "Codex 会话" in page.locator(".sub").inner_text()
