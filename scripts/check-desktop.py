@@ -138,7 +138,8 @@ try:
             lost = Codex("live-lost", "gpt-lost", "low", minutes_ago=20)
             lost.start()
             shows("可能已中断 · 20 分钟没有新记录")
-            page.locator(".minutes [tabindex]").last.focus()
+            # The minute can change here, so the last column may be a newer one.
+            page.locator(".minutes [tabindex]", has=page.get_by_text("gpt-live")).last.focus()
             assert "gpt-live" in page.locator(".minutes [tabindex]:focus .tip").inner_text()
             if "--screenshots" in sys.argv:
                 page.screenshot(path=shots/"live.png", full_page=True)
@@ -361,12 +362,12 @@ finally:
         process.terminate()
         process.wait(8)
     if profile.resolve().parent == scratch.resolve() and profile.name.startswith("ui-"):
-        # WebView2 can keep the profile lock briefly after the window exits.
+        # WebView2 can keep files open, or add some, briefly after the window exits.
         for attempt in range(41):
             try:
                 temp.cleanup()
                 break
-            except PermissionError:
+            except OSError:
                 if attempt == 40:
                     raise
                 time.sleep(0.25)
