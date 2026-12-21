@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tauri::{State, ipc::Channel};
 
@@ -28,22 +29,48 @@ fn empty() -> Snapshot {
 /// The folder being followed and what is known about its logs.
 type Watched = Option<(PathBuf, Monitor)>;
 
+#[derive(Default)]
+struct Latest {
+    root: Option<PathBuf>,
+    result: Option<Result<Value, String>>,
+}
+
 pub struct Desk {
     data: PathBuf,
     skip_scan: bool,
-    snapshot: Mutex<Arc<Snapshot>>,
+    snapshot: Arc<Mutex<Arc<Snapshot>>>,
     task: Mutex<Option<Cancel>>,
-    watched: Arc<Mutex<Watched>>,
+    latest: Arc<Mutex<Latest>>,
 }
 impl Desk {
-    pub fn new(data: PathBuf, skip_scan: bool) -> Self {
-        Self {
+    pub fn new(data: PathBuf, skip_scan: bool) -> std::io::Result<Self> {
+        let desk = Self {
             data,
             skip_scan,
-            snapshot: Mutex::new(Arc::new(empty())),
+            snapshot: Arc::new(Mutex::new(Arc::new(empty()))),
             task: Mutex::default(),
-            watched: Arc::default(),
-        }
+            latest: Arc::default(),
+        };
+        // WebView timers can be suspended while the main window is hidden.
+        let source = Arc::downgrade(&desk.snapshot);
+        let latest = desk.latest.clone();
+        std::thread::Builder::new()
+            .name("live".into())
+            .spawn(move || {
+                let mut watched = None;
+                while let Some(snapshot) = source.upgrade() {
+                    let root = snapshot.lock().unwrap().root.clone();
+                    let result = watch(&mut watched, root.clone(), Local::now())
+                        .map(|view| json!(view))
+                        .map_err(|e| e.to_string());
+                    *latest.lock().unwrap() = Latest {
+                        root,
+                        result: Some(result),
+                    };
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            })?;
+        Ok(desk)
     }
 }
 
@@ -152,14 +179,13 @@ fn watch(
 }
 
 #[tauri::command]
-pub async fn live(state: State<'_, Desk>) -> Result<Option<live::View>, String> {
-    let root = state.snapshot.lock().unwrap().root.clone();
-    let watched = state.watched.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        watch(&mut watched.lock().unwrap(), root, Local::now()).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+pub async fn live(state: State<'_, Desk>) -> Result<Value, String> {
+    let snapshot = state.snapshot.lock().unwrap();
+    let latest = state.latest.lock().unwrap();
+    if snapshot.root != latest.root {
+        return Ok(Value::Null);
+    }
+    latest.result.clone().unwrap_or(Ok(Value::Null))
 }
 
 #[tauri::command]
@@ -340,6 +366,37 @@ mod tests {
         assert!(report(&after).events.is_empty());
         assert_eq!(report(&after).confirmed.total, 0);
         assert!(!data.join("data/usage.sqlite3").exists());
+    }
+
+    #[test]
+    fn background_monitor_reads_new_logs_without_webview_requests() {
+        let base = tempfile::tempdir().unwrap();
+        let desk = Desk::new(base.path().join("data"), true).unwrap();
+        let root = base.path().join("sessions");
+        std::fs::create_dir(&root).unwrap();
+        *desk.snapshot.lock().unwrap() = Arc::new(Snapshot {
+            root: Some(root.clone()),
+            ..empty()
+        });
+        let wait_for_total = |total: u64| {
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(Ok(view)) = &desk.latest.lock().unwrap().result
+                    && view["today"]["total"] == total
+                {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "expected {total}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        wait_for_total(0);
+        let usage = json!({"input_tokens": 42, "output_tokens": 0});
+        let row = json!({"timestamp": Local::now().to_rfc3339(), "type": "event_msg",
+            "payload": {"type": "token_count", "info": {
+                "total_token_usage": usage, "last_token_usage": usage}}});
+        std::fs::write(root.join("new.jsonl"), format!("{row}\n")).unwrap();
+        wait_for_total(42);
     }
 
     #[test]

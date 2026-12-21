@@ -1,6 +1,6 @@
 [package]
 name = "agentdesk-probe"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 publish = false
 
@@ -19,7 +19,7 @@ serde_json = {version="1",optional=true}
 windows = { version="0.62", features=["Win32_System_Com","Win32_UI_Shell","Win32_Foundation","Win32_UI_WindowsAndMessaging"], optional=true }
 
 [features]
-desktop=["dep:windows","dep:serde","dep:serde_json","dep:chrono","dep:agentdesk-ledger","dep:agentdesk-scanner"]
+desktop=["tauri/tray-icon","dep:windows","dep:serde","dep:serde_json","dep:chrono","dep:agentdesk-ledger","dep:agentdesk-scanner"]
 
 [[bin]]
 name="agentdesk"

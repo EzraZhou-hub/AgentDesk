@@ -2,7 +2,51 @@
 mod app;
 mod picker;
 use std::{env, fs, path::PathBuf, time::Duration};
-use tauri::{WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    menu::MenuBuilder,
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
+
+fn restore(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn install_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let menu = MenuBuilder::new(app)
+        .text("open", "打开 AgentDesk")
+        .separator()
+        .text("quit", "退出 AgentDesk")
+        .build()?;
+    TrayIconBuilder::new()
+        .icon(app.default_window_icon().ok_or("缺少托盘图标")?.clone())
+        .tooltip("AgentDesk · 单击打开，右键退出")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => restore(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+            ) {
+                restore(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
 
 fn main() {
     if let Err(e) = run() {
@@ -71,7 +115,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     drop(fs::File::create_new(&probe)?);
     fs::remove_file(probe)?;
     tauri::Builder::default()
-        .manage(app::Desk::new(data, skip_scan || smoke))
+        .manage(app::Desk::new(data, skip_scan || smoke)?)
         .invoke_handler(tauri::generate_handler![
             app::dashboard,
             app::live,
@@ -108,7 +152,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     });
             }
-            builder.build()?;
+            let window = builder.build()?;
+            if !smoke && !ui_test {
+                install_tray(application)?;
+                let main = window.clone();
+                window.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event
+                        && main.hide().is_ok()
+                    {
+                        api.prevent_close();
+                    }
+                });
+            }
             Ok(())
         })
         .run(tauri::generate_context!("desktop/tauri.conf.json"))?;
