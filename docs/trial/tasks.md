@@ -8,6 +8,7 @@
 
 6. 从主窗口和托盘分别打开设置，切换主题和灵动岛大小，修改空闲显示和结束提示。退出后再打开，检查是否保留。测试拖到副屏、移回主屏及恢复默认设置。
 7. 如愿意测试开机自启，开启后重新登录 Windows，检查托盘中只有一个实例且不弹出主窗口。手动启动应恢复窗口。测试后关闭开机自启。
+8. 在 Codex 中完成一次调用，把「订阅额度」的剩余比例和重置时间与官方客户端显示的对照。停用 15 分钟后，检查是否标明「可能过时」。
 
 ## English
 
@@ -19,5 +20,6 @@
 
 6. Open settings from the sidebar and tray. Check theme, strip size, idle visibility and completion duration after restarting. Move the island between screens, recenter it and restore its defaults.
 7. Optionally enable 开机自启, sign back into Windows and verify one tray instance without a main window. Launch manually to restore the window, then disable 开机自启.
+8. After a Codex call, compare the quota left and the reset times under 订阅额度 with the official client. Leave Codex idle for 15 minutes and check that 可能过时 appears.
 
 [匿名反馈 / Feedback](feedback.md)

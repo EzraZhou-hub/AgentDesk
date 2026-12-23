@@ -23,6 +23,7 @@ settings = os.environ.copy()
 # Even an empty value moves the profile, so the app refuses to start with one.
 settings.pop("WEBVIEW2_USER_DATA_FOLDER", None)
 auto = "--auto" in sys.argv
+quota = "--quota" in sys.argv
 # Never point automated UI tests at the developer's Codex directory.
 home = profile / "mock codex"
 settings["CODEX_HOME"] = str(home)
@@ -39,12 +40,12 @@ def write_session():
 class Codex:
     """Writes a log the way Codex does: row by row through one open handle."""
     logs = []
-    def __init__(self, name, model, effort, minutes_ago=0, project="Live"):
+    def __init__(self, name, model, effort, minutes_ago=0, project="Live", provider="openai"):
         self.file = open(sessions / f"{name}.jsonl", "x", encoding="utf8", newline="\n")
         self.logs.append(self.file)
         self.model, self.effort, self.ago, self.total = model, effort, minutes_ago, 0
         self.cwd = "D:\\Projects\\" + project
-        self.row("session_meta", id=name, cwd=self.cwd)
+        self.row("session_meta", id=name, cwd=self.cwd, model_provider=provider)
     def row(self, kind, **payload):
         stamp = (datetime.now().astimezone() - timedelta(minutes=self.ago)).isoformat()
         self.file.write(json.dumps({"timestamp": stamp, "type": kind, "payload": payload}) + "\n")
@@ -52,12 +53,16 @@ class Codex:
     def start(self):
         self.row("event_msg", type="task_started", turn_id="t", model_context_window=1000)
         self.row("turn_context", turn_id="t", cwd=self.cwd, model=self.model, effort=self.effort)
-    def call(self, tokens):
+    def call(self, tokens, *windows):
+        """Each window is its length in minutes, the percent used and its reset time."""
         self.total += tokens
         usage = lambda n: {"input_tokens": n, "cached_input_tokens": 0, "output_tokens": 0,
                            "reasoning_output_tokens": 0, "total_tokens": n}
+        named = [dict(zip(("window_minutes", "used_percent", "resets_at"), w)) for w in windows]
+        limits = dict(zip(("primary", "secondary"), named + [None, None]), limit_id="codex")
         self.row("event_msg", type="token_count", info={"total_token_usage": usage(self.total),
-                 "last_token_usage": usage(tokens), "model_context_window": 1000})
+                 "last_token_usage": usage(tokens), "model_context_window": 1000},
+                 rate_limits=limits if named else None)
     def end(self):
         self.row("event_msg", type="task_complete", turn_id="t")
 
@@ -76,7 +81,7 @@ def write_week():
             row["timestamp"] = (date.today() - delta).isoformat() + stamp[10:]
         (sessions / file.name).write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf8")
 
-if auto:
+if auto or quota:
     write_session()
 else:
     write_week()
@@ -276,6 +281,99 @@ try:
             page.keyboard.press("Escape")
             print("island-ok")
 
+        def check_quota():
+            """What is left of the subscription, as far as official logs know."""
+            island = find("island.html")
+            strip, card = island.locator("#strip"), island.locator("#card .quota")
+            limits = page.locator(".limits")
+            now = int(time.time())
+            five, week = now + 2 * 3600 + 330, now + 3 * 86400 + 330
+            clock = lambda t: datetime.fromtimestamp(t).strftime("%H:%M")
+            def says(text):
+                strip.filter(has_text=re.compile(text)).wait_for(state="attached", timeout=10000)
+            def shows(*rows):
+                """One row per window: its name, what is left, its color and its reset."""
+                for name, left, level, reset in rows:
+                    row = limits.locator(f'.limit[data-level="{level}"]', has=page.get_by_text(name, exact=True))
+                    text = ("" if left == "—" else "剩余 ") + left + ".*" + reset
+                    row.filter(has_text=re.compile(text)).wait_for(state="attached", timeout=10000)
+                assert limits.locator(".limit").count() == len(rows), limits.inner_text()
+            def picture(name):
+                if "--screenshots" in sys.argv:
+                    page.wait_for_timeout(300)
+                    page.screenshot(path=shots/f"quota-{name}.png")
+
+            other = Codex("quota-other", "gpt-other", "low", provider="custom")
+            other.start()
+            other.call(10, (300, 99, five))
+            page.locator(".spaces").get_by_text("gpt-other").wait_for(state="attached")
+            says(r"^Live10 ?00:\d\d$")
+            assert not limits.count() and not card.count(), "a third party's quota is not the subscription's"
+
+            old = Codex("quota-old", "gpt-old", "low", minutes_ago=20)
+            old.call(10, (300, 10, five), (10080, 40, week))
+            shows(("5 小时", "90%", "ok", clock(five)), ("7 天", "60%", "ok", clock(week)))
+            assert re.search(r"来自 Codex 日志 · 可能过时，更新于 \d\d:\d\d$", limits.locator(".between").inner_text())
+            says("额度 60%$")
+            assert "可能过时" in card.text_content()
+            picture("stale")
+
+            main = Codex("quota-main", "gpt-live", "high")
+            main.start()
+            main.call(100, (300, 25, five), (10080, 46, week))
+            shows(("5 小时", "75%", "ok", "还有 2 小时 5 分"), ("7 天", "54%", "ok", "还有 3 天"))
+            assert re.search(r"来自 Codex 日志 · 更新于 \d\d:\d\d$", limits.locator(".between").inner_text())
+            says("额度 54%$")
+            assert "可能过时" not in card.text_content()
+            assert re.fullmatch(f"5 小时额度剩 75%.*{clock(five)}", card.locator(".limit").first.text_content())
+            picture("normal")
+
+            # The color goes by the number on the screen: 20.4 percent left reads 20%.
+            main.call(100, (300, 79.6, five), (10080, 47, week))
+            says(f"^5 小时额度只剩20%.*{clock(five)} 重置$")
+            shows(("5 小时", "20%", "low", clock(five)), ("7 天", "53%", "ok", clock(week)))
+            picture("low")
+            # Known since before the page came up, so it is not news.
+            island.reload()
+            strip.locator(".gauge").wait_for(state="attached")
+            for _ in range(10):
+                assert "只剩" not in strip.inner_text(), "repeats itself: " + strip.inner_text()
+                island.wait_for_timeout(150)
+            says("额度 20%$")
+
+            # Both get worse at once. The one that runs out first is worth the words.
+            main.call(100, (300, 97, five), (10080, 88, week))
+            says("^5 小时额度只剩3%")
+            shows(("5 小时", "3%", "out", clock(five)), ("7 天", "12%", "low", clock(week)))
+            picture("out")
+
+            # Pro has no five hour window.
+            main.call(100, (10080, 89, week))
+            shows(("7 天", "11%", "low", clock(week)))
+            says("额度 11%$")
+            assert card.locator(".limit").count() == 1
+            picture("weekly")
+
+            soon = int(time.time()) + 6
+            main.call(100, (300, 50, soon), (10080, 89, week))
+            shows(("5 小时", "50%", "ok", clock(soon)), ("7 天", "11%", "low", clock(week)))
+            shows(("5 小时", "—", "gone", f"已于 {clock(soon)} 重置"), ("7 天", "11%", "low", clock(week)))
+            says("额度 11%$")
+            assert card.locator(".limit").first.text_content() == "5 小时额度已重置待更新"
+            picture("reset")
+            for width in (1280, 770):
+                page.set_viewport_size({"width": width, "height": 700})
+                for theme in ("dark", "light"):
+                    if page.get_attribute("html", "data-fd-theme") != theme:
+                        click(".sideBottom button")
+                    page.wait_for_timeout(380)
+                    assert limits.evaluate("el=>el.scrollWidth<=el.clientWidth")
+                    if audit:
+                        print(page.evaluate(Path(audit).read_text(encoding="utf8"))["summary"])
+                    picture(f"{theme}-{width}")
+            assert not errors, errors
+            print("quota-ok")
+
         def check_rollback():
             """A rolled back conversation counts in full and shows its evidence."""
             logs = []
@@ -297,6 +395,12 @@ try:
             for log in logs:
                 log.unlink()
             print("rollback-ok")
+        if quota:
+            wait(".sub")
+            check_quota()
+            page.evaluate("document.title='agentdesk-smoke-ok'")
+            process.wait(8)
+            sys.exit()
         if auto:
             wait(".sub")
             check_live()

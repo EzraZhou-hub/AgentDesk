@@ -3,6 +3,7 @@ use crate::open_source;
 use agentdesk_ledger::{
     discover,
     live::{Live, Session, current, stamp, summarize},
+    quota::{Quota, Shown},
 };
 use chrono::{DateTime, Local};
 use serde::Serialize;
@@ -19,6 +20,8 @@ type Time = DateTime<Local>;
 
 /// Holds the last row of almost every log.
 const TAIL: u64 = 64 * 1024;
+/// Room for the first row of a log, which can carry long instructions.
+const HEAD: u64 = 4 * 1024 * 1024;
 /// Idle logs looked at per poll. Folder listings do not show that an open file
 /// has grown, so each look has to open the log.
 const BATCH: usize = 256;
@@ -29,6 +32,8 @@ pub struct View {
     pub finished: u64,
     /// Logs that could not be read at the last look.
     pub unreadable: usize,
+    /// Subscription quota, if any official log has recorded it.
+    pub quota: Option<Shown>,
     #[serde(flatten)]
     pub live: Live,
 }
@@ -51,6 +56,8 @@ pub struct Monitor {
     round: usize,
     finished: u64,
     started: bool,
+    /// Outlives the sessions it came from.
+    quota: Quota,
 }
 
 impl Monitor {
@@ -61,6 +68,7 @@ impl Monitor {
             round: 0,
             finished: 0,
             started: false,
+            quota: Quota::default(),
         })
     }
 
@@ -94,7 +102,7 @@ impl Monitor {
                     continue;
                 }
             }
-            match tail.follow(path, roots, now) {
+            match tail.follow(path, roots, now, &mut self.quota) {
                 Ok(ended) if self.started => self.finished += ended,
                 // A log can be gone by now. The next poll no longer lists it.
                 Err(e) if e.kind() != io::ErrorKind::NotFound => {
@@ -115,6 +123,7 @@ impl Monitor {
         View {
             finished: self.finished,
             unreadable: self.logs.values().filter(|t| t.failed).count(),
+            quota: self.quota.view(now),
             live: summarize(sessions, now),
         }
     }
@@ -126,7 +135,13 @@ impl Tail {
     }
 
     /// Read what was added. Returns how many turns ended in it.
-    fn follow(&mut self, path: &Path, roots: &[PathBuf], now: Time) -> io::Result<u64> {
+    fn follow(
+        &mut self,
+        path: &Path,
+        roots: &[PathBuf],
+        now: Time,
+        quota: &mut Quota,
+    ) -> io::Result<u64> {
         // Most logs are idle, and their length settles it.
         if self.idle() && File::open(path)?.metadata()?.len() == self.len {
             return Ok(0);
@@ -135,13 +150,16 @@ impl Tail {
         let len = file.metadata()?.len();
         if id != self.id || len < self.len {
             // First look, or the log was replaced or rewritten.
-            let quiet = last_row(&mut file, len)?.is_some_and(|t| !current(t, now));
+            let end = last_rows(&mut file, len)?;
+            let quiet = last_stamp(&end).is_some_and(|t| !current(t, now));
             *self = Self {
                 id,
                 ..Self::default()
             };
             if quiet {
                 self.len = len;
+                // It is not read further, but it may hold the latest quota.
+                recall(&mut file, &end, quota)?;
             }
         }
         if len == self.len {
@@ -162,6 +180,7 @@ impl Tail {
             self.offset += row.len() as u64;
             row.clear();
         }
+        quota.merge(session.take_quota());
         self.len = len;
         Ok(ended)
     }
@@ -177,11 +196,39 @@ impl Tail {
     }
 }
 
-/// When the last complete row was written. Unknown if it is too long to fit.
-fn last_row(file: &mut File, len: u64) -> io::Result<Option<Time>> {
+/// The end of a log, holding its last rows.
+fn last_rows(file: &mut File, len: u64) -> io::Result<Vec<u8>> {
     file.seek(SeekFrom::Start(len.saturating_sub(TAIL)))?;
     let mut end = Vec::new();
     file.take(TAIL).read_to_end(&mut end)?;
+    Ok(end)
+}
+
+/// When the last complete row was written. Unknown if it is too long to fit.
+fn last_stamp(end: &[u8]) -> Option<Time> {
     // The first piece can start inside a row, the last can be unfinished.
-    Ok(end.split(|b| *b == b'\n').rev().find_map(stamp))
+    end.split(|b| *b == b'\n').rev().find_map(stamp)
+}
+
+/// Take the quota readings at the end of an idle log. Its first row, which
+/// names the provider, goes in first.
+fn recall(file: &mut File, end: &[u8], quota: &mut Quota) -> io::Result<()> {
+    const KEY: &[u8] = b"\"rate_limits\"";
+    let mut rows = end
+        .split_inclusive(|b| *b == b'\n')
+        .filter(|row| row.ends_with(b"\n") && row.windows(KEY.len()).any(|w| w == KEY))
+        .peekable();
+    if rows.peek().is_none() {
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut head = Vec::new();
+    BufReader::new(file.take(HEAD)).read_until(b'\n', &mut head)?;
+    let mut session = Session::default();
+    session.apply(&head);
+    for row in rows {
+        session.apply(row);
+    }
+    quota.merge(session.take_quota());
+    Ok(())
 }

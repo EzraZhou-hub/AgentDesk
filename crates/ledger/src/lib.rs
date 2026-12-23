@@ -1,6 +1,7 @@
 //! Read-only, full-scan ledger. No session contents are retained in the report.
 mod input;
 pub mod live;
+pub mod quota;
 mod reconcile;
 mod report;
 

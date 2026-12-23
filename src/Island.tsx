@@ -5,7 +5,8 @@ import { createRoot } from 'react-dom/client';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { Icon } from './Charts';
 import { activity, elapsed, useLive } from './Live';
-import { type LiveView, effortLabel, leaf } from './model';
+import { type LiveView, type Quota, effortLabel, leaf } from './model';
+import { level, levels, moment, percentLeft, tightest, windowName } from './quota';
 import type { IslandSettings } from './Settings';
 
 /** Size of the window, as in island.rs. */
@@ -15,6 +16,7 @@ const HEIGHT = 420;
 type Place = { docked: boolean; up: boolean; left: number; right: number; settings: IslandSettings };
 type Rect = [x: number, y: number, width: number, height: number];
 type Notice = { name: string; total?: number; ms: number; at: number };
+type Warning = { name: string; left: number; resets: string; at: number };
 
 const digits = new Intl.NumberFormat('en', {
   notation: 'compact', minimumSignificantDigits: 3, maximumSignificantDigits: 3,
@@ -54,6 +56,43 @@ function useNotice(seconds: number, view?: LiveView | null) {
     return () => clearTimeout(timer);
   }, [notice, seconds]);
   return notice;
+}
+
+/** Speak up once when a window drops to yellow or red. */
+function useWarning(view?: LiveView | null) {
+  const ranks = useRef<Map<number, number>>(undefined);
+  const [warning, setWarning] = useState<Warning>();
+  useEffect(() => {
+    if (!view) return;
+    // What was low before the island came up is old news. The color says it.
+    const known = ranks.current;
+    ranks.current = new Map(known);
+    const worse = (view.quota?.windows ?? []).filter(({ minutes, left }) => {
+      const rank = left == null ? 0 : levels.indexOf(level(left));
+      ranks.current!.set(minutes, rank);
+      return known && rank > (known.get(minutes) ?? 0);
+    });
+    const first = tightest(worse);
+    if (first) setWarning({ name: windowName(first.minutes), left: first.left, resets: first.resets, at: Date.now() });
+  }, [view]);
+  useEffect(() => {
+    if (!warning) return;
+    const timer = setTimeout(() => setWarning(undefined), warning.at + 8000 - Date.now());
+    return () => clearTimeout(timer);
+  }, [warning]);
+  return warning;
+}
+
+/** The tightest window, small, at the end of the line. */
+function Gauge({ quota }: { quota?: Quota | null }) {
+  const w = tightest(quota?.windows ?? []);
+  if (!w) return null;
+  return (
+    <span className="gauge" data-level={level(w.left)} data-stale={quota!.stale || undefined}
+      title={windowName(w.minutes) + '额度剩余'}>
+      额度 {percentLeft(w.left)}
+    </span>
+  );
 }
 
 /** Fit the island around its line or its card. */
@@ -98,7 +137,19 @@ function useShape(open: boolean, place?: Place) {
   return { shell, strip, card };
 }
 
-function Line({ view, error, notice }: { view?: LiveView | null; error: string; notice?: Notice }) {
+function Line({ view, error, notice, warning }: {
+  view?: LiveView | null; error: string; notice?: Notice; warning?: Warning;
+}) {
+  if (warning) {
+    return (
+      <>
+        <i className="dot" data-level={level(warning.left)} />
+        <span className="name">{warning.name}额度只剩</span>
+        <b className="gauge" data-level={level(warning.left)}>{percentLeft(warning.left)}</b>
+        <span className="dim">{moment(warning.resets, view?.now ?? warning.resets)} 重置</span>
+      </>
+    );
+  }
   if (notice) {
     return (
       <>
@@ -125,6 +176,7 @@ function Line({ view, error, notice }: { view?: LiveView | null; error: string; 
       <>
         <span className="dim">今日</span>
         <b>{short(view.today.total)}</b>
+        <Gauge quota={view.quota} />
       </>
     );
   }
@@ -136,6 +188,7 @@ function Line({ view, error, notice }: { view?: LiveView | null; error: string; 
       <b>{short(first.turn?.total)}</b>
       <span className="dim">{since(first.since)}</span>
       {busy.length > 1 && <span className="badge">+{busy.length - 1}</span>}
+      <Gauge quota={view.quota} />
     </>
   );
 }
@@ -172,6 +225,19 @@ function Card({ view }: { view?: LiveView | null }) {
         </section>
       ))}
       {spaces.length > 3 && <div className="row dim"><span>还有 {spaces.length - 3} 个空间</span></div>}
+      {!!view?.quota?.windows.length && (
+        <div className="quota" data-stale={view.quota.stale || undefined}>
+          {view.quota.windows.map(({ minutes, left, resets }) => (
+            <div className="limit" key={minutes} data-level={left == null ? 'gone' : level(left)}>
+              <span>{windowName(minutes)}额度</span>
+              <span className="meter"><i style={{ width: (left ?? 0) + '%' }} /></span>
+              <b>{left == null ? '已重置' : '剩 ' + percentLeft(left)}</b>
+              <span className="dim">{left == null ? '待更新' : moment(resets, view.now)}</span>
+            </div>
+          ))}
+          {view.quota.stale && <div className="dim note">可能过时，更新于 {moment(view.quota.seen, view.now)}</div>}
+        </div>
+      )}
       {view && (
         <footer>
           <span>今日 <b>{short(view.today.total)}</b></span>
@@ -188,7 +254,8 @@ function Island() {
   const [place, setPlace] = useState<Place>();
   const prefs = place?.settings;
   const notice = useNotice(prefs?.noticeSeconds ?? 5, view);
-  const idle = !notice && !view?.workspaces.some((w) => w.state === 'running');
+  const warning = useWarning(view);
+  const idle = !notice && !warning && !view?.workspaces.some((w) => w.state === 'running');
   const [over, setOver] = useState(false);
   const [pinned, setPinned] = useState(() => localStorage.islandPinned === 'on');
   const [away, setAway] = useState(false);
@@ -246,7 +313,7 @@ function Island() {
       onPointerDown={press}
       onContextMenu={(e) => e.preventDefault()}
     >
-      <div id="strip" ref={strip}><Line view={view} error={error} notice={notice} /></div>
+      <div id="strip" ref={strip}><Line view={view} error={error} notice={notice} warning={warning} /></div>
       <div id="card" ref={card}>
         <div id="tools">
           <button aria-label="固定展开" aria-pressed={pinned} title={pinned ? '取消固定' : '固定展开'} onClick={pin}>

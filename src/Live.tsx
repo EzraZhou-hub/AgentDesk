@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Icon, scaleLabel } from './Charts';
-import { type Counts, type LiveModel, type LiveView, type Totals, effortLabel, leaf, num, path } from './model';
+import { type Counts, type LiveModel, type LiveView, type Quota, type Totals, effortLabel, leaf, num, path } from './model';
+import { level, moment, percentLeft, until, windowName } from './quota';
 
 /** Which model holds which chart color. Free places are undefined. */
 type Colors = (string | null | undefined)[];
@@ -154,6 +155,32 @@ function Workspaces({ view, paint }: { view: LiveView; paint: Paint }) {
   );
 }
 
+/** What is left of the subscription, as far as the logs know. */
+function Limits({ quota, now }: { quota: Quota; now: string }) {
+  return (
+    <section className="card limits" data-stale={quota.stale || undefined}>
+      <div className="between">
+        <h2>订阅额度</h2>
+        <span className="seen">
+          来自 Codex 日志 · <span>{quota.stale && '可能过时，'}更新于 {moment(quota.seen, now)}</span>
+        </span>
+      </div>
+      {quota.windows.map(({ minutes, left, resets }) => (
+        <div className="limit" key={minutes} data-level={left == null ? 'gone' : level(left)}>
+          <span>{windowName(minutes)}</span>
+          <b>{left == null ? '—' : <><small>剩余</small> {percentLeft(left)}</>}</b>
+          <span className="meter" aria-hidden><i style={{ width: (left ?? 0) + '%' }} /></span>
+          <span className="reset">
+            {left == null
+              ? `已于 ${moment(resets, now)} 重置，下次调用后更新`
+              : `${moment(resets, now)} 重置 · 还有 ${until(resets, now)}`}
+          </span>
+        </div>
+      ))}
+    </section>
+  );
+}
+
 /** Round steps that cover `peak` with at most four lines above zero. */
 function ticks(peak: number) {
   const size = 10 ** Math.floor(Math.log10(peak / 4));
@@ -266,6 +293,7 @@ export function LivePage({ live: { view, colors, error }, busy, connect }: {
       )}
       {view && (
         <>
+          {!!view.quota?.windows.length && <Limits quota={view.quota} now={view.now} />}
           <Tiles view={view} />
           <Workspaces view={view} paint={paint} />
           <Minutes view={view} colors={colors} paint={paint} />

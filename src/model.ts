@@ -105,10 +105,14 @@ export type LiveModel = {
   last: Counts | null;
   context: number | null;
 };
+/** One subscription window. `left` is unknown once it has reset. */
+export type QuotaWindow = { minutes: number; left: number | null; resets: string };
+export type Quota = { seen: string; stale: boolean; windows: QuotaWindow[] };
 export type LiveView = {
   now: string;
   finished: number;
   unreadable: number;
+  quota?: Quota | null;
   today: Totals;
   recent: Totals;
   workspaces: { project: string | null; state: LiveModel['state']; models: LiveModel[] }[];

@@ -338,3 +338,38 @@ fn one_locked_log_does_not_hide_the_others() {
     let view = case.look(now);
     assert_eq!((view.live.today.total, view.unreadable), (200, 0));
 }
+
+#[test]
+fn quota_comes_from_official_logs_even_idle_ones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let reset = (noon() + TimeDelta::days(3)).timestamp();
+    let log = |name: &str, provider: &str, time: DateTime<Local>, used: f64| {
+        let at = time.to_rfc3339();
+        let rows = [
+            json!({"timestamp": at, "type": "session_meta",
+                   "payload": {"id": name, "cwd": DESK, "model_provider": provider}}),
+            json!({"timestamp": at, "type": "event_msg", "payload": {"type": "token_count", "info": null,
+                "rate_limits": {"limit_id": "codex", "secondary": null, "primary":
+                    {"window_minutes": 10080, "used_percent": used, "resets_at": reset}}}}),
+        ];
+        fs::write(
+            tmp.path().join(name),
+            rows.map(|r| format!("{r}\n")).concat(),
+        )
+        .unwrap();
+    };
+    // Yesterday's log is otherwise left unread. A third party's limits are not ours.
+    log("old.jsonl", "openai", noon() - TimeDelta::days(1), 40.0);
+    log(
+        "other.jsonl",
+        "custom",
+        noon() - TimeDelta::minutes(1),
+        90.0,
+    );
+    let mut monitor = Monitor::open(tmp.path()).unwrap();
+    monitor.poll(noon()).unwrap();
+    let quota = monitor.view(noon()).quota.unwrap();
+    let left: Vec<_> = quota.windows.iter().map(|w| (w.minutes, w.left)).collect();
+    assert_eq!(left, [(10080, Some(60.0))]);
+    assert!(quota.stale);
+}

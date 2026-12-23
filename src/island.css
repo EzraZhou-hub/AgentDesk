@@ -42,9 +42,9 @@ b { font-weight: 600; }
 /* Not quite 0: the browser then paints the card ahead of its first opening. */
 :not(.open) > #card { opacity: .01; pointer-events: none; }
 
-#strip { display: flex; align-items: center; gap: 10px; height: 30px; padding: 0 16px; }
-#island[data-size="compact"] #strip { font-size: 12px; gap: 7px; padding-inline: 11px; }
-#island[data-size="large"] #strip { font-size: 15px; gap: 12px; padding-inline: 20px; }
+#strip { --gap: 10px; display: flex; align-items: center; gap: var(--gap); height: 30px; padding: 0 16px; }
+#island[data-size="compact"] #strip { --gap: 7px; font-size: 12px; padding-inline: 11px; }
+#island[data-size="large"] #strip { --gap: 12px; font-size: 15px; padding-inline: 20px; }
 #strip .name { max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
 #strip .fd-icon { color: #2cb570; stroke-width: 2.4; }
 .dim, [data-state='idle'] { color: #adb2c0; }
@@ -79,6 +79,36 @@ footer {
   color: #adb2c0;
 }
 footer b { color: #f5f6fa; }
+
+.gauge { color: #adb2c0; }
+.gauge::before { content: '·'; margin-right: var(--gap); color: #606675; }
+b.gauge::before { content: none; }
+.gauge[data-level='low'] { color: #ffb340; }
+.gauge[data-level='out'] { color: #ff6b63; }
+.gauge[data-stale] { opacity: .7; }
+.dot[data-level='low'] { background: #ffb340; }
+.dot[data-level='out'] { background: #ff6b63; }
+
+.quota {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) max-content max-content;
+  column-gap: 12px;
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid #2a2c34;
+}
+.quota > * { grid-column: 1 / -1; }
+.quota .limit { display: grid; grid-template-columns: subgrid; align-items: center; }
+.quota .limit > b, .quota .limit > :last-child { text-align: right; }
+.quota .meter { height: 4px; border-radius: 2px; background: #30333c; overflow: hidden; }
+.quota .meter i { display: block; height: 100%; background: #51a6ff; }
+.quota .limit[data-level='low'] .meter i { background: #ffb340; }
+.quota .limit[data-level='out'] .meter i { background: #ff6b63; }
+.quota .limit[data-level='low'] b { color: #ffb340; }
+.quota .limit[data-level='out'] b { color: #ff6b63; }
+.quota .limit[data-level='gone'] b { color: #adb2c0; font-weight: 400; }
+.quota .note { font-size: 12px; line-height: 18px; }
+.quota + footer { margin-top: 6px; }
 
 #tools { position: absolute; top: 10px; right: 14px; z-index: 1; display: flex; gap: 2px; }
 button {

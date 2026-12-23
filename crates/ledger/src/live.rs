@@ -3,6 +3,7 @@
 use crate::{
     Totals, Usage,
     input::{label, time, turn_effort},
+    quota::{self, Quota},
 };
 use chrono::{DateTime, Local, TimeDelta};
 use serde::Serialize;
@@ -57,6 +58,9 @@ pub struct Session {
     turn: Option<Turn>,
     calls: Vec<Call>,
     seen: Option<Time>,
+    /// Only the official provider's limits are the subscription's.
+    official: bool,
+    quota: Quota,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -135,6 +139,7 @@ impl Session {
             (Some("session_meta"), ..) if self.id.is_none() => {
                 self.id = label(&p["id"]);
                 self.project = label(&p["cwd"]);
+                self.official = p["model_provider"] == "openai";
             }
             (Some("turn_context"), ..) => {
                 self.project = label(&p["cwd"]);
@@ -162,7 +167,14 @@ impl Session {
                     return true;
                 }
             }
-            (Some("event_msg"), Some("token_count"), Some(at)) => self.count(&p["info"], at),
+            (Some("event_msg"), Some("token_count"), Some(at)) => {
+                if self.official
+                    && let Some(seen) = quota::reading(&p["rate_limits"], at)
+                {
+                    self.quota.add(&seen);
+                }
+                self.count(&p["info"], at);
+            }
             _ => {}
         }
         false
@@ -212,6 +224,11 @@ impl Session {
     /// Whether the log was written to recently.
     pub fn active(&self, now: Time) -> bool {
         self.seen.is_some_and(|t| current(t, now))
+    }
+
+    /// Hand over the quota readings taken in since the last call.
+    pub fn take_quota(&mut self) -> Quota {
+        std::mem::take(&mut self.quota)
     }
 
     /// Forget calls that no view needs any more.

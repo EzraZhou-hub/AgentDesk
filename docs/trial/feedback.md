@@ -1,4 +1,4 @@
-# AgentDesk 0.1.7 试用反馈 / Trial feedback
+# AgentDesk 0.2.0 试用反馈 / Trial feedback
 
 只记录操作体验，无需填写个人数据。 / Report usability only. Do not include personal data.
 
@@ -11,6 +11,8 @@
 | 能否定位用量峰值 / Found peak usage | |
 | 能否定位项目和会话 / Found project and session | |
 | 能否核对用量来源 / Verified usage | |
+| 剩余额度与官方客户端是否一致 / Quota matched the official client | |
+| 能否区分 Token 用量和剩余额度 / Told tokens and quota apart | |
 | 最先卡住的操作 / First point of friction | |
 | 误解的文字或数字 / Confusing label or number | |
 | 最想改进的一点 / Most useful improvement | |
