@@ -7,16 +7,21 @@ import { type SetStateAction, useEffect, useLayoutEffect, useMemo, useRef, useSt
 import { createRoot } from 'react-dom/client';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { Icon, Models, Spark, Trend } from './Charts';
-import { Events, Evidence, Files, Modal } from './Details';
+import { Events, Evidence, Files, Modal, SessionDetails } from './Details';
 import { LivePage, useLive } from './Live';
+import { keyOf } from './sessions';
 import { Settings, type Theme } from './Settings';
+import { Sources } from './Sources';
 import {
+  type Connection,
   type Dimension,
   type Filters,
   type Report,
   type Result,
   type Row,
   type Section,
+  type Task,
+  type Tool,
   type Totals,
   date,
   dates,
@@ -24,8 +29,8 @@ import {
   leaf,
   modelEfforts,
   num,
-  path,
   selector,
+  toolNames,
 } from './model';
 
 const names = { live: '实时监测', overview: '用量概览', events: '事件明细', files: '数据源' };
@@ -36,7 +41,12 @@ const metrics = [
   ['output', '输出', 'arrow-up-right'],
   ['cached_input', '缓存输入', 'archive'],
 ] as const;
-const groups = { project: 'projects', model: 'models', session: 'sessions' } as const;
+const groups = { project: 'projects', model: 'models', session: 'sessions', tool: 'tools' } as const;
+type Grouping = keyof typeof groups;
+const icons = { project: 'folder-fill', model: 'sparkles', session: 'doc-text', tool: 'window' };
+
+/** Whether the sources changed, and what went wrong with one of them. */
+type Update = [changed: boolean, problem: string | null];
 
 function Summary({ data, days, open }: { data: Result; days: string[]; open: () => void }) {
   const usage = data.report.confirmed;
@@ -76,8 +86,18 @@ function Summary({ data, days, open }: { data: Result; days: string[]; open: () 
   );
 }
 
-function Ranking({ report, pick }: { report: Report; pick: (k: Dimension, n: string | null) => void }) {
-  const [dimension, setDimension] = useState<Dimension>('project');
+/** Reports only know tools by their codes. */
+const titleOf = (dimension: Grouping, name: string | null) =>
+  dimension === 'tool' ? toolNames[name as Tool] : name ?? '未知';
+
+function Ranking({ report, both, pick }: {
+  report: Report;
+  /** Whether there are two tools to compare. */
+  both: boolean;
+  pick: (k: Grouping, n: string | null) => void;
+}) {
+  const [chosen, setDimension] = useState<Grouping>('project');
+  const dimension = both || chosen !== 'tool' ? chosen : 'project';
   const [sort, setSort] = useState<keyof Totals>('total');
   const [reverse, setReverse] = useState(false);
   const [limit, setLimit] = useState(5);
@@ -85,7 +105,7 @@ function Ranking({ report, pick }: { report: Report; pick: (k: Dimension, n: str
   const items = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return report[groups[dimension]]
-      .filter((g) => (g.name ?? '未知').toLowerCase().includes(needle))
+      .filter((g) => titleOf(dimension, g.name).toLowerCase().includes(needle))
       .sort((a, b) => ((b.usage[sort] ?? -1) - (a.usage[sort] ?? -1)) * (reverse ? -1 : 1));
   }, [report, dimension, query, sort, reverse]);
   function reorder(k: keyof Totals) {
@@ -110,7 +130,7 @@ function Ranking({ report, pick }: { report: Report; pick: (k: Dimension, n: str
           />
         </label>
         <div className="tabs">
-          {(Object.keys(groups) as Dimension[]).map((d) => (
+          {(Object.keys(groups) as Grouping[]).filter((d) => both || d !== 'tool').map((d) => (
             <button
               aria-pressed={d === dimension}
               key={d}
@@ -138,20 +158,19 @@ function Ranking({ report, pick }: { report: Report; pick: (k: Dimension, n: str
       </div>
       {items.slice(0, limit).map((g, i) => {
         const rate = (100 * g.usage.total) / report.confirmed.total;
+        const title = titleOf(dimension, g.name);
         return (
           <button
             className="rankRow item"
             key={JSON.stringify([dimension, g.name])}
             onClick={() => pick(dimension, g.name)}
-            title={dimension === 'model' ? (g.name ?? '未知') + ' · ' + modelEfforts(g) : g.name ?? '未知'}
+            title={dimension === 'model' ? title + ' · ' + modelEfforts(g) : title}
           >
             <span className="rankName">
               <small>{String(i + 1).padStart(2, '0')}</small>
-              <Icon
-                id={dimension === 'project' ? 'folder-fill' : dimension === 'model' ? 'sparkles' : 'doc-text'}
-              />
+              <Icon id={icons[dimension]} />
               <span>
-                {dimension === 'project' ? leaf(g.name) : (g.name ?? '未知')}
+                {dimension === 'project' ? leaf(g.name) : title}
                 {dimension === 'model' && <small>{modelEfforts(g)}</small>}
               </span>
             </span>
@@ -183,6 +202,12 @@ function Ranking({ report, pick }: { report: Report; pick: (k: Dimension, n: str
   );
 }
 
+/** Named after its folder, unless that is where the tool keeps its logs anyway. */
+function sourceName({ tool, cache }: Connection) {
+  const folder = leaf(cache.bindings[0].resolved);
+  return ['sessions', 'projects'].includes(folder) ? toolNames[tool] + ' 会话' : folder;
+}
+
 function App() {
   const [settings, setSettings] = useState(false);
   const [theme, setTheme] = useState<Theme>(() =>
@@ -195,6 +220,8 @@ function App() {
   const [range, setRange] = useState(7);
   const [end, setEnd] = useState(() => date(new Date()));
   const [filters, setFilters] = useState<Filters>({});
+  /** The only one to look at. */
+  const [tool, setTool] = useState<Tool>();
   const [version, setVersion] = useState(0);
   const [status, setStatus] = useState('all');
   const [page, setPage] = useState(0);
@@ -202,16 +229,20 @@ function App() {
   const [error, setError] = useState('');
   const [pending, setPending] = useState('');
   const [autoStart, setAutoStart] = useState(() => localStorage.codexAutoStart !== 'off');
-  const [progress, setProgress] = useState<[number, number]>();
+  const [progress, setProgress] = useState<[tool: Tool, done: number, all: number]>();
   const [event, setEvent] = useState<Row>();
+  const [session, setSession] = useState<{ task: Task; reason?: string | null }>();
   const [confirm, setConfirm] = useState(false);
   const live = useLive();
   const days = useMemo(() => dates(end, range), [end, range]);
   const r = data?.report;
-  const source = !r ? '正在加载…' : !data?.cache ? '未连接日志' :
-    leaf(r.roots[0]) === 'sessions' ? 'Codex 会话' : leaf(r.roots[0]);
+  const sources = data?.connected ?? [];
+  const both = sources.length > 1;
+  const source = !r ? '正在加载…' : !sources.length ? '未连接日志'
+    : both ? sources.map((s) => toolNames[s.tool]).join('、') : sourceName(sources[0]);
+  const outdated = sources.filter((s) => s.cache.warning);
   const busy = !!pending;
-  const connected = section === 'live' ? !!live.view && !live.error : !!data?.cache && !data.cache.warning;
+  const connected = section === 'live' ? !!live.view && !live.error : sources.length > outdated.length;
   const ranged = section === 'overview' || section === 'events';
   // The automatic update in progress, and the turns it or the last one covered.
   const quiet = useRef<Promise<void>>(Promise.resolve());
@@ -222,8 +253,11 @@ function App() {
     const timer = setTimeout(() => {
       covered.current = { turns, at: Date.now() };
       quiet.current = quiet.current
-        .then(() => invoke<boolean>('update_source', { action: 'refresh', progress: new Channel() }))
-        .then((changed) => { if (changed) reload(); })
+        .then(() => invoke<Update>('update_source', { action: 'refresh', progress: new Channel() }))
+        .then(([changed, problem]) => {
+          if (changed) reload();
+          if (problem) setError(problem);
+        })
         .catch((e) => setError(String(e)));
     }, Math.max(0, covered.current.at + 15000 - Date.now()));
     return () => clearTimeout(timer);
@@ -235,13 +269,22 @@ function App() {
   useEffect(() => {
     const sync = () => setSystemDark(system.matches);
     const open = () => setSettings(true);
+    // Comes with the reason why its own window does not.
+    const show = (e: Event) => setSession((e as CustomEvent).detail);
     system.addEventListener('change', sync);
     window.addEventListener('open-settings', open);
+    window.addEventListener('open-session', show);
     return () => {
       system.removeEventListener('change', sync);
       window.removeEventListener('open-settings', open);
+      window.removeEventListener('open-session', show);
     };
   }, [system]);
+  useEffect(() => {
+    // Once it has left the list, the last that was known about it stays up.
+    const latest = (old: Task) => live.view?.tasks.find((t) => keyOf(t) === keyOf(old)) ?? old;
+    setSession((old) => old && { ...old, task: latest(old.task) });
+  }, [live.view]);
   useEffect(() => {
     void update(autoStart ? 'startup' : 'reset');
   }, []);
@@ -249,6 +292,7 @@ function App() {
     if (!version) return;
     let active = true;
     const view = {
+      tool: tool ?? null,
       section,
       status,
       page,
@@ -271,7 +315,7 @@ function App() {
     return () => {
       active = false;
     };
-  }, [version, days, end, filters, section, status, page]);
+  }, [version, days, end, filters, tool, section, status, page]);
 
   /** A range that ended today still does after midnight. */
   function follow() {
@@ -299,10 +343,19 @@ function App() {
     setEnd(date(new Date()));
     filter({ ...filters, day: undefined });
   }
-  function pick(key: Dimension, value: string | null) {
-    filter({ ...filters, [key]: value });
+  function look(at?: Tool) {
+    setTool(at);
+    setPage(0);
+  }
+  function pick(key: Grouping, value: string | null) {
+    if (key === 'tool') look(value as Tool);
+    else filter({ ...filters, [key]: value });
     if (key === 'session') nav('events');
     else window.scrollTo(0, 0);
+  }
+  async function jump(task: Task) {
+    const reason = await invoke<string | null>('jump', { key: keyOf(task), details: false }).catch(String);
+    setSession((old) => old && keyOf(old.task) === keyOf(task) ? { ...old, reason } : old);
   }
   async function update(action: string) {
     if (busy) return;
@@ -310,16 +363,18 @@ function App() {
     setPending(action);
     setError('');
     setProgress(undefined);
-    const channel = new Channel<[number, number]>();
+    const channel = new Channel<NonNullable<typeof progress>>();
     channel.onmessage = setProgress;
     await quiet.current;
     try {
-      const changed = await invoke<boolean>('update_source', { action, progress: channel });
+      const [changed, problem] = await invoke<Update>('update_source', { action, progress: channel });
+      if (problem) setError(problem);
       if (changed) {
         if (automatic || ['reset', 'choose', 'clear'].includes(action)) {
           setRange(7);
           setEnd(date(new Date()));
           filter({});
+          look();
           nav((s) => (s === 'live' ? s : 'overview'));
         }
         setPage(0);
@@ -328,7 +383,7 @@ function App() {
     } catch (e) {
       const reason = String(e);
       setError(action === 'startup'
-        ? `未加载本机 Codex 会话。可重新识别或手动选择目录。${reason}`
+        ? `未加载本机会话。可重新识别或手动选择目录。${reason}`
         : reason);
     } finally {
       if (action === 'startup') setVersion(1);
@@ -344,7 +399,7 @@ function App() {
       disabled={busy}
       aria-label="刷新"
       title="刷新"
-      onClick={() => update(data?.cache ? 'refresh' : 'auto')}
+      onClick={() => update(sources.length ? 'refresh' : 'auto')}
     >
       <Icon id="arrow-clockwise" />
     </button>
@@ -373,7 +428,10 @@ function App() {
           <small>当前数据源</small>
           <button className="sourceInfo" onClick={() => nav('files')} title={source + ' · 查看数据源'} aria-label="查看数据源">
             <Icon id="tray" />
-            <span>{source}{data?.cache && <small>{num(data.files)} 份日志文件</small>}</span>
+            <span>
+              {both ? sources.length + ' 个来源' : source}
+              {sources.length > 0 && <small>{num(sources.reduce((n, s) => n + s.files, 0))} 份日志文件</small>}
+            </span>
             <Icon id="chevron-right" />
           </button>
           <button
@@ -407,7 +465,15 @@ function App() {
             <h1>{names[section]}</h1>
             {data && (
               <div className="sub">
-                <span className="connection" data-connected={connected} title={source}>{source}</span>
+                {both && section !== 'live' ? (
+                  <div className="tabs" role="group" aria-label="工具">
+                    {[undefined, ...sources.map((s) => s.tool)].map((t) => (
+                      <button key={t ?? ''} aria-pressed={t === tool} onClick={() => look(t)}>
+                        {t ? toolNames[t] : '全部'}
+                      </button>
+                    ))}
+                  </div>
+                ) : <span className="connection" data-connected={connected} title={source}>{source}</span>}
                 {ranged && (
                   <span>
                     {days[0]}
@@ -466,13 +532,13 @@ function App() {
         {busy && (
           <div className="banner" role="status">
             {progress
-              ? progress[1]
-                ? '正在扫描 ' + progress.join(' / ')
+              ? progress[2]
+                ? `正在扫描 ${toolNames[progress[0]]} 的日志 ${progress[1]} / ${progress[2]}`
                 : '正在查找日志文件…'
               : pending.startsWith('choose')
                 ? '请选择日志目录'
                 : pending === 'startup' || pending === 'auto'
-                  ? '正在识别本机 Codex 会话…'
+                  ? '正在识别本机会话…'
                   : '正在更新账本…'}
             {pending !== 'clear' && progress && (
               <button onClick={() => invoke('cancel')}>取消扫描</button>
@@ -485,11 +551,11 @@ function App() {
             <button onClick={() => setError('')}>关闭</button>
           </div>
         )}
-        {section !== 'live' && data?.cache?.warning && (
-          <div className="banner warning" role="alert">
-            来源不可用，当前显示上一次完整结果。{data.cache.warning}
+        {section !== 'live' && outdated.map((s) => (
+          <div className="banner warning" role="alert" key={s.tool}>
+            读不到 {toolNames[s.tool]} 的日志，当前显示上一次完整结果。{s.cache.warning}
           </div>
-        )}
+        ))}
         {section !== 'live' && !!r?.damaged && (
           <div className="banner warning" role="alert">
             {r.damaged} 份压缩日志损坏或不完整，只统计了能读出的部分。
@@ -522,7 +588,7 @@ function App() {
             </button>
           </div>
         )}
-        {section === 'live' && <LivePage live={live} busy={busy} connect={update} />}
+        {section === 'live' && <LivePage live={live} busy={busy} connect={update} open={(task) => setSession({ task })} />}
         {section !== 'live' && data && r && (
           <>
             {section === 'overview' && (
@@ -531,7 +597,7 @@ function App() {
                   <Summary data={data} days={filters.day ? [filters.day] : days}
                     open={() => nav('events', 'included')} />
                 )}
-                {data.cache && (
+                {sources.length > 0 && (
                   <div className="notice">
                     <button onClick={() => nav('events', 'included')}>
                       <Icon id="checkmark-circle" />
@@ -564,21 +630,21 @@ function App() {
                         onPick={(n) => pick('model', n)}
                       />
                     </div>
-                    <Ranking report={r} pick={pick} />
+                    <Ranking report={r} both={both && !tool} pick={pick} />
                   </>
                 ) : (
                   <section className="card empty" data-total={r.confirmed.total}>
                     <Icon id="tray" />
-                    <h2>{!data.cache ? '尚未加载 Codex 日志' : data.files ? '当前范围没有可确认的用量' : '目录中没有 JSONL 文件'}</h2>
-                    <p>{!data.cache ? '自动查找本机 Codex 会话，或选择存放 JSONL 日志的文件夹。'
-                      : data.files ? '试试更改统计周期或筛选条件。' : '请选择包含 Codex 会话日志的文件夹。'}</p>
+                    <h2>{!sources.length ? '尚未加载日志' : data.files ? '当前范围没有可确认的用量' : '目录中没有 JSONL 文件'}</h2>
+                    <p>{!sources.length ? '自动查找本机的 Codex 和 Claude Code 会话，或选择存放 JSONL 日志的文件夹。'
+                      : data.files ? '试试更改统计周期或筛选条件。' : '请选择包含会话日志的文件夹。'}</p>
                     <div className="emptyActions">
-                      {!data.cache && (
+                      {!sources.length && (
                         <button className="primary" disabled={busy} onClick={() => update('auto')}>
-                          自动识别 Codex
+                          自动识别
                         </button>
                       )}
-                      {data.cache && (range !== 30 || end !== data.today) && !!data.files && (
+                      {sources.length > 0 && (range !== 30 || end !== data.today) && !!data.files && (
                         <button className="primary" onClick={() => period(30)}>查看近 30 天</button>
                       )}
                       {r.review > 0 && (
@@ -592,7 +658,7 @@ function App() {
                         </button>
                       )}
                       <button className="link" disabled={busy} onClick={() => update('choose')}>
-                        <Icon id="folder" />{data.cache ? '更换目录' : '选择日志目录'}
+                        <Icon id="folder" />{sources.length ? '更换目录' : '选择日志目录'}
                       </button>
                     </div>
                   </section>
@@ -600,83 +666,16 @@ function App() {
               </>
             )}
             {section === 'events' && (
-              <Events r={r} status={status} change={(s) => nav('events', s)} open={setEvent} />
+              <Events r={r} both={both} status={status} change={(s) => nav('events', s)} open={setEvent} />
             )}
             {section === 'files' && (
               <>
-                <section className="card source">
-                  <div className="between">
-                    <h2>
-                      {data.cache ? '本机日志' : '未连接日志'} ·{' '}
-                      {data.files} 份文件
-                    </h2>
-                    <button className="primary" disabled={busy} onClick={() => update('choose')}>
-                      <Icon id="folder" />
-                      选择目录
-                    </button>
-                  </div>
-                  <dl>
-                    <div>
-                      <dt>日志源</dt>
-                      <dd>{data.cache ? path(r.roots[0]) : '未选择'}</dd>
-                    </div>
-                    {data.cache && path(r.roots[0]) !== data.cache.bindings[0].selected && (
-                      <div>
-                        <dt>选择入口</dt>
-                        <dd>{data.cache.bindings[0].selected}</dd>
-                      </div>
-                    )}
-                    <div>
-                      <dt>数据目录</dt>
-                      <dd>{path(data.data)}</dd>
-                    </div>
-                    <div>
-                      <dt>扫描时间</dt>
-                      <dd>{data.cache ? r.scanned_at.slice(0, 19).replace('T', ' ') : '尚未扫描'}</dd>
-                    </div>
-                    {data.cache && (
-                      <div>
-                        <dt>最近扫描</dt>
-                        <dd>
-                          完整解析 {data.cache.counts.full} · 追加 {data.cache.counts.appended} · 复用{' '}
-                          {data.cache.counts.unchanged} · 移除 {data.cache.counts.removed}
-                        </dd>
-                      </div>
-                    )}
-                  </dl>
-                  <div className="tools">
-                    <button disabled={busy} onClick={() => update('auto')}>
-                      自动识别 Codex
-                    </button>
-                    {data.cache && (
-                      <>
-                        <button disabled={busy} onClick={() => update('rebuild')}>
-                          重建缓存
-                        </button>
-                        <button disabled={busy} className="danger" onClick={() => setConfirm(true)}>
-                          清空缓存
-                        </button>
-                      </>
-                    )}
-                  </div>
-                  <label className="autoStart">
-                    <span>启动时自动识别并读取本机 Codex 会话</span>
-                    <span className="fd-switch">
-                      <input
-                        type="checkbox"
-                        role="switch"
-                        checked={autoStart}
-                        disabled={busy}
-                        onChange={(e) => {
-                          localStorage.codexAutoStart = e.target.checked ? 'on' : 'off';
-                          setAutoStart(e.target.checked);
-                        }}
-                      />
-                      <span className="fd-switch__track" />
-                    </span>
-                  </label>
-                  <p>只读扫描 Codex 目录下的 sessions 文件夹。关闭自动识别后，下次启动时可手动加载日志。</p>
-                </section>
+                <Sources connected={sources} data={data.data} busy={busy} update={update}
+                  clear={() => setConfirm(true)} autoStart={autoStart}
+                  setAutoStart={(on) => {
+                    localStorage.codexAutoStart = on ? 'on' : 'off';
+                    setAutoStart(on);
+                  }} />
                 <Files r={r} status={status} change={(s) => nav('files', s)} />
               </>
             )}
@@ -698,6 +697,21 @@ function App() {
       </main>
       {settings && <Settings theme={theme} setTheme={setTheme} close={() => setSettings(false)} />}
       {event && <Evidence e={event} close={() => setEvent(undefined)} />}
+      {session && (
+        <SessionDetails
+          key={keyOf(session.task)}
+          task={session.task}
+          now={live.view?.now ?? session.task.seen}
+          reason={session.reason}
+          close={() => setSession(undefined)}
+          jump={() => jump(session.task)}
+          events={(id) => {
+            setSession(undefined);
+            look();
+            pick('session', id);
+          }}
+        />
+      )}
       {confirm && (
         <Modal title="清空全部统计缓存？" close={() => setConfirm(false)}>
           <p>这会删除当前数据目录下所有来源的统计库并清空当前显示。源日志和配置会保留。</p>

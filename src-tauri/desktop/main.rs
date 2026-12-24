@@ -1,11 +1,14 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod app;
 mod island;
+mod jump;
+mod notify;
 mod picker;
 mod startup;
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tauri::{
@@ -15,11 +18,25 @@ use tauri::{
 };
 
 fn restore(app: &tauri::AppHandle) {
+    // Tests stay out of sight.
+    if app
+        .state::<Arc<notify::Notify>>()
+        .note(serde_json::json!({"open": "main"}))
+    {
+        return;
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
+}
+
+/// Replace a settings file at once, so that no crash leaves half of it.
+fn store(file: &Path, settings: &impl serde::Serialize) -> io::Result<()> {
+    let temp = file.with_extension("json.tmp");
+    fs::write(&temp, serde_json::to_vec(settings)?)?;
+    fs::rename(temp, file)
 }
 
 /// Take the data folder until the app quits. Another copy would put a second
@@ -54,6 +71,7 @@ fn install_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let menu = MenuBuilder::new(app)
         .text("open", "打开 AgentDesk")
         .item(&island::switch(app.handle())?)
+        .item(&notify::menu(app.handle())?)
         .text("settings", "设置…")
         .separator()
         .text("quit", "退出 AgentDesk")
@@ -73,7 +91,7 @@ fn install_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             }
             island::NAME => island::show(app, !app.state::<island::Island>().shown()),
             "quit" => app.exit(0),
-            _ => {}
+            id => notify::pick(app, id),
         })
         .on_tray_icon_event(|tray, event| {
             if matches!(
@@ -125,6 +143,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             background = true;
         } else if arg == "--no-scan" || arg == "--sample" {
             skip_scan = true;
+        } else if arg == "--locate" {
+            // Only jump.rs starts it like this.
+            let log_or_pid = args.next().ok_or("缺少日志文件或进程号")?;
+            return Ok(jump::report(&log_or_pid)?);
         } else if arg == "--smoke-test" {
             smoke = true;
         } else if cfg!(debug_assertions) && arg == "--ui-test" {
@@ -173,13 +195,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let signal = data.join("show");
+    let notify = notify::Notify::load(&data, test);
     tauri::Builder::default()
         .manage(startup::Startup {
             test_dir: test.then(|| data.clone()),
             data_dir: custom.then(|| data.clone()),
         })
         .manage(island::Island::load(&data))
-        .manage(app::Desk::new(data, skip_scan || smoke)?)
+        .manage(notify.clone())
+        .manage(app::Desk::new(data, skip_scan || smoke, notify)?)
         .invoke_handler(tauri::generate_handler![
             app::dashboard,
             app::live,
@@ -191,7 +215,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             island::island_shape,
             island::island_drag,
             island::island_open,
-            island::island_hide
+            island::island_hide,
+            jump::jump,
+            notify::notify_settings,
+            notify::notify_test
         ])
         .setup(move |application| {
             let mut builder = WebviewWindowBuilder::new(
@@ -224,6 +251,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     });
             }
             let window = builder.build()?;
+            notify::start(application.handle());
             // User interface tests get the island too, but nothing shows it.
             if !smoke {
                 island::apply(application.handle());
@@ -234,6 +262,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 std::thread::spawn(move || {
                     loop {
                         island::update(&handle);
+                        notify::tick(&handle);
                         if fs::remove_file(&signal).is_ok() {
                             restore(&handle);
                         }

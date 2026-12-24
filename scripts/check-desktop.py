@@ -1,4 +1,6 @@
 """Test empty state and isolated synthetic logs in a hidden WebView2 profile."""
+import ctypes
+from ctypes import wintypes
 from datetime import date, datetime, timedelta
 import json
 import re
@@ -8,6 +10,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from xml.etree import ElementTree
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -24,12 +27,17 @@ settings = os.environ.copy()
 settings.pop("WEBVIEW2_USER_DATA_FOLDER", None)
 auto = "--auto" in sys.argv
 quota = "--quota" in sys.argv
-# Never point automated UI tests at the developer's Codex directory.
+several = "--sessions" in sys.argv
+both = "--claude" in sys.argv
+# Never point automated UI tests at the developer's own logs.
 home = profile / "mock codex"
 settings["CODEX_HOME"] = str(home)
+claude_home = profile / "mock claude"
+settings["CLAUDE_CONFIG_DIR"] = str(claude_home)
 data = profile / "app"
 data.mkdir()
 sessions = home / "sessions"
+projects = claude_home / "projects"
 def write_session():
     sessions.mkdir(parents=True, exist_ok=True)
     fixture = (root / "fixtures/minimal/a.jsonl").read_text(encoding="utf8")
@@ -40,19 +48,22 @@ def write_session():
 class Codex:
     """Writes a log the way Codex does: row by row through one open handle."""
     logs = []
-    def __init__(self, name, model, effort, minutes_ago=0, project="Live", provider="openai"):
+    def __init__(self, name, model, effort, minutes_ago=0, project="Live", provider="openai", **header):
         self.file = open(sessions / f"{name}.jsonl", "x", encoding="utf8", newline="\n")
         self.logs.append(self.file)
         self.model, self.effort, self.ago, self.total = model, effort, minutes_ago, 0
         self.cwd = "D:\\Projects\\" + project
-        self.row("session_meta", id=name, cwd=self.cwd, model_provider=provider)
+        self.opened = (datetime.now() - timedelta(minutes=minutes_ago)).strftime("%H:%M")
+        header = {"originator": "Codex Desktop", **header}
+        self.row("session_meta", id=name, cwd=self.cwd, model_provider=provider, **header)
     def row(self, kind, **payload):
         stamp = (datetime.now().astimezone() - timedelta(minutes=self.ago)).isoformat()
         self.file.write(json.dumps({"timestamp": stamp, "type": kind, "payload": payload}) + "\n")
         self.file.flush()
     def start(self):
         self.row("event_msg", type="task_started", turn_id="t", model_context_window=1000)
-        self.row("turn_context", turn_id="t", cwd=self.cwd, model=self.model, effort=self.effort)
+        self.row("turn_context", turn_id="t", cwd=self.cwd, model=self.model, effort=self.effort,
+                 approval_policy="on-request")
     def call(self, tokens, *windows):
         """Each window is its length in minutes, the percent used and its reset time."""
         self.total += tokens
@@ -63,8 +74,84 @@ class Codex:
         self.row("event_msg", type="token_count", info={"total_token_usage": usage(self.total),
                  "last_token_usage": usage(tokens), "model_context_window": 1000},
                  rate_limits=limits if named else None)
-    def end(self):
-        self.row("event_msg", type="task_complete", turn_id="t")
+    def ask(self):
+        self.row("response_item", type="function_call", name="request_user_input_async",
+                 call_id="question", arguments="{}")
+        self.row("response_item", type="function_call_output", call_id="question", output='{"accepted": true}')
+    def answer(self):
+        self.row("event_msg", type="user_message", message="synthetic answer")
+    def escalate(self, seconds_ago=0):
+        """A call that needs approval. Codex does not log that it asks for it."""
+        self.ago = seconds_ago / 60
+        self.row("response_item", type="function_call", name="shell_command", call_id="command",
+                 arguments='{"sandbox_permissions": "require_escalated"}')
+        self.ago = 0
+    def output(self):
+        self.row("response_item", type="function_call_output", call_id="command", output="done")
+    def end(self, failure=None):
+        error = {"codex_error_info": failure, "message": "synthetic"} if failure else None
+        self.row("event_msg", type="task_complete", turn_id="t", error=error)
+
+class Claude:
+    """Writes a log the way Claude Code does, and next to it which program has the session open."""
+    opened = []
+    def __init__(self, name, project="Live", model="claude-opus-5-6", minutes_ago=0, entrypoint="claude-desktop"):
+        folder = projects / ("D--Projects-" + project)
+        folder.mkdir(parents=True, exist_ok=True)
+        self.path = folder / f"{name}.jsonl"
+        self.path.touch()
+        self.name, self.model, self.ago, self.answers = name, model, minutes_ago, 0
+        self.fields = {"sessionId": name, "cwd": "D:\\Projects\\" + project, "entrypoint": entrypoint}
+        self.since = datetime.fromtimestamp(self.path.stat().st_ctime).strftime("%H:%M")
+        self.process = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE,
+                                        creationflags=subprocess.CREATE_NO_WINDOW)
+        self.opened.append(self)
+        self.does("busy")
+    def does(self, status, waiting=None):
+        times = [wintypes.FILETIME() for _ in range(4)]
+        handle = wintypes.HANDLE(int(self.process._handle))
+        assert ctypes.windll.kernel32.GetProcessTimes(handle, *map(ctypes.byref, times))
+        born = times[0].dwHighDateTime << 32 | times[0].dwLowDateTime
+        now = int(time.time() * 1000)
+        entry = {"pid": self.process.pid, "sessionId": self.name, "procStart": str(born),
+                 "startedAt": now - 3600_000, "status": status, "statusUpdatedAt": now, "waitingFor": waiting}
+        file = claude_home / f"sessions/{self.process.pid}.json"
+        file.parent.mkdir(exist_ok=True)
+        file.write_text(json.dumps(entry), encoding="utf8")
+    def row(self, kind, content, message={}, **fields):
+        stamp = (datetime.now().astimezone() - timedelta(minutes=self.ago)).isoformat()
+        row = {"type": kind, "timestamp": stamp, **self.fields, **fields,
+               "message": {"role": kind, "content": content, **message}}
+        with open(self.path, "a", encoding="utf8", newline="\n") as file:
+            file.write(json.dumps(row) + "\n")
+    def prompt(self):
+        self.row("user", "synthetic prompt")
+    def answer(self, tokens, stop="tool_use", tool=None):
+        """A tenth of the input is new, two tenths go to the cache and the rest comes from it."""
+        self.answers += 1
+        usage = {"input_tokens": tokens // 10, "cache_creation_input_tokens": tokens // 5,
+                 "cache_read_input_tokens": tokens - tokens // 10 - tokens // 5, "output_tokens": 10}
+        block = {"type": "tool_use", "id": "call", "name": tool, "input": {}} if tool else {"type": "text", "text": "ok"}
+        self.row("assistant", [block], {"id": f"{self.name}-{self.answers}", "model": self.model,
+                 "stop_reason": stop, "usage": usage}, effort="max")
+    def result(self):
+        self.row("user", [{"type": "tool_result", "tool_use_id": "call", "content": "synthetic answer"}])
+    def fail(self, error, resets):
+        self.row("assistant", [{"type": "text", "text": "API Error"}],
+                 {"id": "x", "model": "<synthetic>", "stop_reason": "stop_sequence", "usage": {}},
+                 isApiErrorMessage=True, error=error, quotaLimits={"resetsAt": resets})
+    def quit(self):
+        self.process.kill()
+        self.process.wait()
+
+def write_claude():
+    """Three finished logs from yesterday, 985 tokens in all."""
+    source = root / "fixtures/claude"
+    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    for file in source.rglob("*.jsonl"):
+        copy = projects / file.relative_to(source)
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_text(file.read_text(encoding="utf8").replace("2026-12-15", yesterday), encoding="utf8")
 
 def write_week():
     sessions.mkdir(parents=True, exist_ok=True)
@@ -81,10 +168,12 @@ def write_week():
             row["timestamp"] = (date.today() - delta).isoformat() + stamp[10:]
         (sessions / file.name).write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf8")
 
-if auto or quota:
+if auto or quota or several or both:
     write_session()
 else:
     write_week()
+if both:
+    write_claude()
 scale = "--scale-125" in sys.argv
 settings["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
     "--remote-debugging-port=0 --remote-debugging-address=127.0.0.1 "
@@ -96,28 +185,46 @@ audit = os.getenv("AGENTDESK_AUDIT")
 shots = scratch / "ui-preview" if "--screenshots" in sys.argv else profile
 shots.mkdir(exist_ok=True)
 args = [str(exe), "--ui-test", "--data-dir", str(data)]
-process = subprocess.Popen(args,
-                           env=settings, creationflags=subprocess.CREATE_NO_WINDOW)
-try:
+process = None
+def launch():
+    """Start the app and return where its web views can be reached."""
+    global process
     port_file = data / "webview/EBWebView/DevToolsActivePort"
+    port_file.unlink(missing_ok=True)
+    process = subprocess.Popen(args, env=settings, creationflags=subprocess.CREATE_NO_WINDOW)
     for _ in range(120):
         if port_file.exists() and port_file.stat().st_size:
             break
         time.sleep(.1)
-    port = int(port_file.read_text().splitlines()[0])
+    return "http://127.0.0.1:" + port_file.read_text().splitlines()[0]
+def notices():
+    file = data / "notices.jsonl"
+    return [json.loads(row) for row in file.read_text(encoding="utf8").splitlines()] if file.exists() else []
+def toasts():
+    """Every notification so far: its tag with its texts, or with None once taken back."""
+    texts = lambda xml: [text.text for text in ElementTree.fromstring(xml).iter("text")]
+    return [(row["tag"], texts(row["xml"]) if "xml" in row else None) for row in notices() if "tag" in row]
+def jumps():
+    """Everything that would have been opened or brought to the front so far."""
+    return [row for row in notices() if "tag" not in row]
+try:
     with sync_playwright() as pw:
-        browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+        browser = pw.chromium.connect_over_cdp(launch())
         errors = []
-        def find(name):
+        def find(name, browser=browser):
+            context = browser.contexts[0]
             for _ in range(100):
-                for page in browser.contexts[0].pages:
+                for page in context.pages:
                     if page.url.endswith(name):
                         page.set_default_timeout(5000)
                         page.on("pageerror", lambda e: errors.append(str(e)))
                         return page
                 # Lets Playwright hear about new windows.
-                browser.contexts[0].pages[0].wait_for_timeout(100)
-            raise AssertionError(f"no window shows {name}: {[p.url for p in browser.contexts[0].pages]}")
+                if context.pages:
+                    context.pages[0].wait_for_timeout(100)
+                else:
+                    context.wait_for_event("page", timeout=10000)
+            raise AssertionError(f"no window shows {name}: {[p.url for p in context.pages]}")
         page = find("tauri.localhost/")
         if scale:
             assert page.evaluate("window.devicePixelRatio") == 1.25
@@ -125,6 +232,54 @@ try:
         print("test profile", profile)
         click = lambda sel: page.locator(sel).first.evaluate("el=>el.click()")
         wait = lambda sel: page.locator(sel).first.wait_for(state="attached")
+        def soon(count):
+            for _ in range(50):
+                if count():
+                    break
+                page.wait_for_timeout(100)
+        told, went = [], []
+        def hears(*news):
+            """Exactly these notifications were added, and nothing follows them."""
+            told.extend(news)
+            soon(lambda: len(toasts()) >= len(told))
+            page.wait_for_timeout(1500)
+            assert toasts() == told, (toasts(), told)
+        def goes(**where):
+            went.append(where)
+            soon(lambda: len(jumps()) >= len(went))
+            assert jumps() == went, (jumps(), went)
+        def picture(name, of=page):
+            if "--screenshots" in sys.argv:
+                of.wait_for_timeout(400)
+                of.screenshot(path=shots/f"{name}.png")
+        def hover(island, on):
+            island.mouse.move(400, 10 if on else 459)
+            island.locator("#island.open").wait_for(state="attached" if on else "detached")
+        def looks(check, name, widths=(1280, 770)):
+            """Nothing sticks out in either theme."""
+            for width in widths:
+                page.set_viewport_size({"width": width, "height": 700})
+                for theme in ("dark", "light"):
+                    if page.get_attribute("html", "data-fd-theme") != theme:
+                        click(".sideBottom button")
+                    page.wait_for_timeout(380)
+                    check(width)
+                    if audit:
+                        print(page.evaluate(Path(audit).read_text(encoding="utf8"))["summary"])
+                    picture(f"{name}-{theme}-{width}")
+        def fits(sel):
+            def check(width):
+                assert page.locator(sel).evaluate("el=>el.scrollWidth<=el.clientWidth"), (sel, width)
+            return check
+        def move(folder, to):
+            """The app may just be reading in there."""
+            for attempt in range(20):
+                try:
+                    return folder.rename(to)
+                except PermissionError:
+                    if attempt == 19:
+                        raise
+                    time.sleep(.1)
 
         def overview(total):
             click('nav [title="用量概览"]')
@@ -132,9 +287,9 @@ try:
 
         def check_live():
             """Rows must show up by themselves while Codex holds the log open."""
-            spaces = page.locator(".spaces")
+            spaces = page.locator(".sessions")
             shows = lambda text: spaces.get_by_text(text).first.wait_for(state="attached")
-            row = lambda model: page.locator(".spaces tbody tr", has=page.get_by_text(model)).last
+            row = lambda model: page.locator(".sessions tbody tr", has=page.get_by_text(model)).last
             assert page.locator("nav [aria-current]").get_attribute("title") == "实时监测"
             main = Codex("live-main", "gpt-live", "high")
             main.start()
@@ -145,11 +300,13 @@ try:
             main.call(40)
             row("gpt-live").get_by_text("140", exact=True).wait_for(state="attached")
             assert row("gpt-live").locator("td").all_inner_texts()[1:] == ["40", "4%"]
-            reviewer = Codex("live-review", "codex-auto-review", "low")
+            reviewer = Codex("live-review", "codex-auto-review", "low", parent_thread_id="live-main")
             reviewer.start()
             shows("codex-auto-review")
-            assert "1个空间" in page.locator(".metric").first.inner_text().replace(" ", "")
-            assert "2 个模型 · 2 个会话" in page.locator(".metric").first.inner_text()
+            assert spaces.locator("tbody").count() == 1, "a reviewer belongs to the session it works for"
+            assert "子会话" in row("codex-auto-review").inner_text()
+            assert "1个会话" in page.locator(".metric").first.inner_text().replace(" ", "")
+            assert "2 个模型" in page.locator(".metric").first.inner_text()
             lost = Codex("live-lost", "gpt-lost", "low", minutes_ago=20)
             lost.start()
             shows("可能已中断 · 20 分钟没有新记录")
@@ -204,7 +361,7 @@ try:
             island.wait_for_selector('#island[data-size=compact]', state="attached")
             dialog.get_by_label("背景不透明度").select_option("80")
             expect(island.locator("#island")).to_have_css("background-color", "rgba(0, 0, 0, 0.8)")
-            dialog.get_by_label("本轮结束提示").select_option("10")
+            dialog.get_by_label("提示停留时间").select_option("10")
             wait('.preferences fieldset:enabled option[value="10"]:checked')
             dialog.get_by_label("空闲时显示今日用量").evaluate("el=>el.click()")
             wait('.preferences fieldset:enabled input[aria-label="空闲时显示今日用量"]:not(:checked)')
@@ -226,7 +383,7 @@ try:
             says = lambda text: strip.filter(has_text=re.compile(text)).wait_for(state="attached")
             opened = lambda is_open: island.locator("#island.open").wait_for(
                 state="attached" if is_open else "detached")
-            hover = lambda on: island.mouse.move(400, 10 if on else 419)
+            hover = lambda on: island.mouse.move(400, 10 if on else 459)
             says("^今日1.90k$")
             check_settings(island)
             main = Codex("island-main", "gpt-live", "high", minutes_ago=2)
@@ -245,11 +402,11 @@ try:
             print(row, card.inner_text())
             hover(False)
             opened(False)
-            card.locator("[aria-pressed]").evaluate("el=>el.click()")
+            card.get_by_label("固定展开").evaluate("el=>el.click()")
             opened(True)
             island.reload()
             opened(True)
-            card.locator("[aria-pressed]").evaluate("el=>el.click()")
+            card.get_by_label("固定展开").evaluate("el=>el.click()")
             opened(False)
             # Only turns of a minute or more are worth a word when they end.
             quick.end()
@@ -298,15 +455,10 @@ try:
                     text = ("" if left == "—" else "剩余 ") + left + ".*" + reset
                     row.filter(has_text=re.compile(text)).wait_for(state="attached", timeout=10000)
                 assert limits.locator(".limit").count() == len(rows), limits.inner_text()
-            def picture(name):
-                if "--screenshots" in sys.argv:
-                    page.wait_for_timeout(300)
-                    page.screenshot(path=shots/f"quota-{name}.png")
-
             other = Codex("quota-other", "gpt-other", "low", provider="custom")
             other.start()
             other.call(10, (300, 99, five))
-            page.locator(".spaces").get_by_text("gpt-other").wait_for(state="attached")
+            page.locator(".sessions").get_by_text("gpt-other").wait_for(state="attached")
             says(r"^Live10 ?00:\d\d$")
             assert not limits.count() and not card.count(), "a third party's quota is not the subscription's"
 
@@ -316,7 +468,7 @@ try:
             assert re.search(r"来自 Codex 日志 · 可能过时，更新于 \d\d:\d\d$", limits.locator(".between").inner_text())
             says("额度 60%$")
             assert "可能过时" in card.text_content()
-            picture("stale")
+            picture("quota-stale")
 
             main = Codex("quota-main", "gpt-live", "high")
             main.start()
@@ -326,13 +478,13 @@ try:
             says("额度 54%$")
             assert "可能过时" not in card.text_content()
             assert re.fullmatch(f"5 小时额度剩 75%.*{clock(five)}", card.locator(".limit").first.text_content())
-            picture("normal")
+            picture("quota-normal")
 
             # The color goes by the number on the screen: 20.4 percent left reads 20%.
             main.call(100, (300, 79.6, five), (10080, 47, week))
             says(f"^5 小时额度只剩20%.*{clock(five)} 重置$")
             shows(("5 小时", "20%", "low", clock(five)), ("7 天", "53%", "ok", clock(week)))
-            picture("low")
+            picture("quota-low")
             # Known since before the page came up, so it is not news.
             island.reload()
             strip.locator(".gauge").wait_for(state="attached")
@@ -345,14 +497,14 @@ try:
             main.call(100, (300, 97, five), (10080, 88, week))
             says("^5 小时额度只剩3%")
             shows(("5 小时", "3%", "out", clock(five)), ("7 天", "12%", "low", clock(week)))
-            picture("out")
+            picture("quota-out")
 
             # Pro has no five hour window.
             main.call(100, (10080, 89, week))
             shows(("7 天", "11%", "low", clock(week)))
             says("额度 11%$")
             assert card.locator(".limit").count() == 1
-            picture("weekly")
+            picture("quota-weekly")
 
             soon = int(time.time()) + 6
             main.call(100, (300, 50, soon), (10080, 89, week))
@@ -360,19 +512,391 @@ try:
             shows(("5 小时", "—", "gone", f"已于 {clock(soon)} 重置"), ("7 天", "11%", "low", clock(week)))
             says("额度 11%$")
             assert card.locator(".limit").first.text_content() == "5 小时额度已重置待更新"
-            picture("reset")
-            for width in (1280, 770):
-                page.set_viewport_size({"width": width, "height": 700})
-                for theme in ("dark", "light"):
-                    if page.get_attribute("html", "data-fd-theme") != theme:
-                        click(".sideBottom button")
-                    page.wait_for_timeout(380)
-                    assert limits.evaluate("el=>el.scrollWidth<=el.clientWidth")
-                    if audit:
-                        print(page.evaluate(Path(audit).read_text(encoding="utf8"))["summary"])
-                    picture(f"{theme}-{width}")
+            picture("quota-reset")
+            looks(fits(".limits"), "quota")
             assert not errors, errors
             print("quota-ok")
+
+        def check_sessions():
+            """Which session needs the user: in both windows, in its details and in the notifications."""
+            island = find("island.html")
+            strip, card = island.locator("#strip"), island.locator("#card")
+            tasks = card.locator("section")
+            def says(text):
+                strip.filter(has_text=re.compile(text)).wait_for(state="attached", timeout=10000)
+            def press(part, wait=350):
+                hover(island, True)
+                island.wait_for_timeout(wait)
+                box = part.bounding_box()
+                island.mouse.click(box["x"] + 40, box["y"] + box["height"] / 2)
+            rows = page.locator(".sessions tbody")
+            tile = page.locator(".metric").first
+            row = lambda session: rows.filter(has_text=session.model)
+            def shows(session, text):
+                row(session).filter(has_text=re.compile(text)).wait_for(state="attached", timeout=10000)
+
+            main = Codex("live-main", "gpt-main", "high", minutes_ago=2)
+            main.start()
+            main.ago = 0
+            other = Codex("live-other", "gpt-other", "low")
+            other.start()
+            shows(main, "正在调用 02:")
+            shows(other, "正在调用 00:")
+            assert rows.count() == 2, "two sessions of one project"
+            assert "2个会话" in tile.inner_text().replace(" ", "")
+            assert f"{main.opened} 开始" in row(main).inner_text()
+
+            # Each change belongs to one of them and is told once.
+            main.ask()
+            shows(main, "等你回答 00:0")
+            shows(other, "正在调用 00:")
+            assert main.model in rows.first.inner_text(), "what needs the user comes first"
+            assert "1 个等你处理" in tile.inner_text()
+            hears(("live-main", ["Live · 等你回答", f"Codex · {main.opened} 开始的会话"]))
+            says(r"^Live等你回答 00:\d\d$")
+            picture("island-asking", island)
+            # One click leads there, and then the line has other things to say.
+            island.mouse.click(400, 10)
+            goes(open="codex://threads/live-main")
+            hover(island, False)
+            says(r"^Live000:\d\d$")
+            island.reload()
+            says(r"^Live000:\d\d$")
+            main.answer()
+            shows(main, "正在调用 02:")
+            hears(("live-main", None))
+            main.escalate(25)
+            shows(main, "可能在等你批准 00:2")
+            other.end("usage_limit_exceeded")
+            shows(other, "刚刚失败 · 额度已用完")
+            hears(("live-main", ["Live · 可能在等你批准", f"Codex · {main.opened} 开始的会话", "有一步操作迟迟没有结果"]),
+                  ("live-other", ["Live · 本轮失败", f"Codex · {other.opened} 开始的会话", "额度已用完"]))
+            says(r"^Live可能在等你批准 00:\d\d\+1$")
+            hover(island, True)
+            assert "2 个等你处理" in card.inner_text()
+            first, second = tasks.all_inner_texts()
+            assert main.opened + " 开始" in first and "可能在等你批准 00:" in first, first
+            assert "失败 · 额度已用完" in second, second
+            picture("island-card", island)
+            hover(island, False)
+            # Whoever opens the card has seen what failed. What waits goes on waiting.
+            says(r"^Live可能在等你批准 00:\d\d$")
+            looks(fits(".sessions"), "sessions")
+
+            # The details say what a state is based on.
+            row(main).locator("button").evaluate("el=>el.click()")
+            dialog = page.locator("dialog[open]")
+            dialog.wait_for()
+            details = dialog.inner_text()
+            for part in ("可能在等你批准", "Codex 不记录批准请求", "Codex 桌面版", "live-main", main.cwd,
+                         str(sessions / "live-main.jsonl")):
+                assert part in details, (part, details)
+            picture("sessions-details")
+            back = dialog.get_by_text("回到会话")
+            back.evaluate("el=>el.click()")
+            goes(open="codex://threads/live-main")
+            page.keyboard.press("Escape")
+
+            # Nothing opens unless it is certain what. Then the details say why.
+            terminal = Codex("live-terminal", "gpt-terminal", "low", project="Terminal", originator="codex_cli_rs")
+            terminal.start()
+            terminal.file.close()
+            shows(terminal, "正在调用 00:")
+            row(terminal).locator("button").evaluate("el=>el.click()")
+            assert "命令行" in dialog.inner_text()
+            back.evaluate("el=>el.click()")
+            dialog.get_by_text("可能已经关闭").wait_for()
+            picture("sessions-closed")
+            page.keyboard.press("Escape")
+            editor = Codex("live-editor", "gpt-editor", "low", project="Editor", originator="codex_vscode")
+            editor.start()
+            shows(editor, "正在调用 00:")
+            row(editor).locator("button").evaluate("el=>el.click()")
+            assert "编辑器" in dialog.inner_text() and not back.count()
+            page.keyboard.press("Escape")
+            assert jumps() == went, (jumps(), went)
+
+            # The card has room for five, and each of them is a way to its session.
+            fifth = Codex("live-fifth", "gpt-fifth", "low", project="Fifth")
+            fifth.start()
+            fifth.call(100, (300, 25, int(time.time()) + 7200), (10080, 46, int(time.time()) + 3 * 86400))
+            sixth = Codex("live-sixth", "gpt-sixth", "low", project="Sixth")
+            sixth.start()
+            sixth.end()
+            card.get_by_text("还有 1 个会话").wait_for(state="attached")
+            assert tasks.count() == 5 and "gpt-sixth" not in card.inner_text()
+            card.locator(".quota").wait_for(state="attached")
+            # A quota that may be out of date takes one more line.
+            height, room = card.evaluate("el=>[el.scrollHeight, innerHeight - 8]")
+            assert height + 18 <= room, (height, room)
+            hover(island, True)
+            picture("island-full", island)
+            press(tasks.filter(has_text="gpt-editor"))
+            goes(open="main")
+            assert "没有跳转：编辑器里的会话还不能直接跳转" in dialog.inner_text()
+            page.keyboard.press("Escape")
+            hover(island, False)
+            press(card.locator(".summary"), 1100)
+            goes(open="main")
+            assert not dialog.count()
+            hover(island, False)
+            says("^Live可能在等你批准")
+            # The card opens under the pointer of whoever is about to click on the line.
+            press(card.locator(".summary"))
+            goes(open="codex://threads/live-main")
+            hover(island, False)
+            says(r"^Terminal000:\d\d\+2额度 54%$")
+
+            row(main).locator("button").evaluate("el=>el.click()")
+            dialog.get_by_text("查看用量事件").evaluate("el=>el.click()")
+            page.locator(".chips", has_text="live-main").wait_for()
+            click(".chips .link")
+            click('nav [title="实时监测"]')
+
+            # What Codex calls a session comes from the conversation, so it stays out until asked for.
+            name = {"id": "live-main", "thread_name": "Synthetic name"}
+            (home / "session_index.jsonl").write_text(json.dumps(name) + "\n", encoding="utf8")
+            page.wait_for_timeout(1500)
+            assert "Synthetic name" not in page.locator("body").inner_text() + card.text_content()
+            click('button[title="设置"]')
+            preferences = page.locator(".preferences")
+            preferences.get_by_label("显示会话名称").evaluate("el=>el.click()")
+            shows(main, "Synthetic name")
+            card.get_by_text("Synthetic name").wait_for(state="attached")
+            preferences.get_by_label("提示音").select_option("mail")
+            preferences.get_by_text("发送测试通知").evaluate("el=>el.click()")
+            hears(("test", ["AgentDesk 通知测试", "能看到这条，说明通知可以正常弹出。"]))
+            assert "Notification.Mail" in (data / "notices.jsonl").read_text(encoding="utf8").splitlines()[-1]
+            if "--screenshots" in sys.argv:
+                preferences.get_by_label("提示音").scroll_into_view_if_needed()
+                picture("sessions-settings")
+            moon = card.get_by_label("免打扰")
+            expect(moon).to_have_attribute("aria-pressed", "false")
+            moon.evaluate("el=>el.click()")
+            expect(moon).to_have_attribute("aria-pressed", "true")
+            preferences.get_by_text(re.compile(r"\d\d:\d\d 自动关闭")).wait_for()
+            main.output()
+            main.ask()
+            shows(main, "等你回答 00:0")
+            hears(("live-main", None))
+            says("^Live等你回答")
+            preferences.get_by_label("免打扰").select_option("off")
+            expect(moon).to_have_attribute("aria-pressed", "false")
+            page.keyboard.press("Escape")
+            main.answer()
+            shows(main, "正在调用 02:")
+            main.ask()
+            hears(("live-main", ["Live · 等你回答", "Codex · Synthetic name"]))
+
+            # What has been told stays told after a restart.
+            page.evaluate("document.title='agentdesk-smoke-ok'")
+            process.wait(8)
+            again = find("tauri.localhost/", pw.chromium.connect_over_cdp(launch()))
+            again.locator(".sessions tbody", has_text="等你回答").wait_for(state="attached", timeout=15000)
+            again.wait_for_timeout(3000)
+            assert toasts() == told, (toasts(), told)
+            assert not errors, errors
+            print("sessions-ok")
+            again.evaluate("document.title='agentdesk-smoke-ok'")
+            process.wait(8)
+
+        def check_claude():
+            """Two tools side by side: what each of them uses, and which of them a session belongs to."""
+            island = find("island.html")
+            strip, card = island.locator("#strip"), island.locator("#card")
+            rows = page.locator(".sessions tbody")
+            row = lambda session: rows.filter(has_text=session.model)
+            dialog = page.locator("dialog[open]")
+            def says(text):
+                strip.filter(has_text=re.compile(text)).wait_for(state="attached", timeout=10000)
+            def shows(session, text):
+                row(session).filter(has_text=re.compile(text)).wait_for(state="attached", timeout=10000)
+            assert page.locator(".sub .connection").inner_text() == "Codex、Claude Code"
+            now = int(time.time())
+            codex = Codex("live-codex", "gpt-live", "high")
+            codex.start()
+            codex.call(100)
+            codex.call(40, (300, 25, now + 7200), (10080, 46, now + 3 * 86400))
+            claude = Claude("live-claude", minutes_ago=2)
+            claude.prompt()
+            claude.ago = 0
+            claude.answer(200)
+            shows(codex, f"Codex · {codex.opened} 开始.*正在调用 00:")
+            shows(claude, f"Claude Code · {claude.since} 开始.*正在调用 02:")
+            assert "思考强度 最高" in row(claude).inner_text()
+            recent = page.locator(".metric", has_text="近 5 分钟").inner_text()
+            assert "Codex 140 · Claude Code 210" in recent, recent
+
+            # Claude Code says itself that it waits. Its app has no link to a session, so its window has to do.
+            claude.does("waiting", "permission prompt")
+            shows(claude, "等你批准 00:0")
+            assert "可能" not in row(claude).inner_text()
+            hears((claude.name, ["Live · 等你批准", f"Claude Code · {claude.since} 开始的会话"]))
+            says(r"^LiveClaude等你批准 00:\d\d$")
+            picture("claude-strip", island)
+            hover(island, True)
+            assert f"Claude · {claude.since} 开始" in card.inner_text(), card.inner_text()
+            assert f"Codex · {codex.opened} 开始" in card.inner_text()
+            assert "Codex 5 小时额度" in card.inner_text()
+            picture("claude-card", island)
+            hover(island, False)
+            looks(fits(".sessions"), "claude-live")
+            row(claude).locator("button").evaluate("el=>el.click()")
+            for part in ("Claude Code 写明它从", "起在等你批准", "Claude 桌面版", claude.name, str(claude.path)):
+                assert part in dialog.inner_text(), (part, dialog.inner_text())
+            picture("claude-details")
+            dialog.get_by_text("打开 Claude").evaluate("el=>el.click()")
+            goes(front="Claude")
+            page.keyboard.press("Escape")
+            island.mouse.click(400, 10)
+            goes(front="Claude")
+            hover(island, False)
+            says(r"^LiveCodex140\d\d:\d\d额度 54%$")
+
+            claude.does("busy")
+            shows(claude, "正在调用 02:")
+            hears((claude.name, None))
+            claude.answer(100, tool="AskUserQuestion")
+            shows(claude, "等你回答 00:0")
+            hears((claude.name, ["Live · 等你回答", f"Claude Code · {claude.since} 开始的会话"]))
+            claude.result()
+            shows(claude, "正在调用 02:")
+            hears((claude.name, None))
+            resets = now + 7200
+            clock = datetime.fromtimestamp(resets).strftime("%H:%M")
+            claude.fail("usage_limit", resets)
+            shows(claude, f"刚刚失败 · 额度已用完，{clock} 重置")
+            hears((claude.name, ["Live · 本轮失败", f"Claude Code · {claude.since} 开始的会话", f"额度已用完，{clock} 重置"]))
+
+            # A program that is gone cannot go on, however short the silence.
+            terminal = Claude("live-terminal", "Terminal", "claude-haiku-5-5", entrypoint="cli")
+            terminal.prompt()
+            terminal.answer(50)
+            shows(terminal, "正在调用 00:")
+            terminal.quit()
+            shows(terminal, "刚刚中断")
+            row(terminal).locator("button").evaluate("el=>el.click()")
+            assert "Claude Code 命令行" in dialog.inner_text()
+            dialog.get_by_text("回到会话").evaluate("el=>el.click()")
+            dialog.get_by_text("没有找到运行它的程序").wait_for()
+            page.keyboard.press("Escape")
+            hears()
+            assert jumps() == went, (jumps(), went)
+
+            # What a session is called comes from the conversation, so it stays out until asked for.
+            claude.row("custom-title", "", customTitle="Synthetic title")
+            page.wait_for_timeout(1500)
+            assert "Synthetic title" not in page.locator("body").inner_text() + card.text_content()
+            click('button[title="设置"]')
+            page.locator(".preferences").get_by_label("显示会话名称").evaluate("el=>el.click()")
+            shows(claude, "Claude Code · Synthetic title")
+            page.keyboard.press("Escape")
+
+            # Codex: 700 before and 40 now. Claude Code: 985 before, then 210, 110 and 60.
+            tool = lambda name: page.locator(".sub").get_by_role("button", name=name, exact=True).evaluate("el=>el.click()")
+            click('nav [title="用量概览"]')
+            click('[aria-label="刷新"]')
+            wait('[data-total="2105"]')
+            pages = {"用量概览": "claude-overview", "事件明细": "claude-events", "数据源": "claude-sources"}
+            def tidy(width):
+                assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth"), width
+                # The switch may take a line of its own, but nothing covers it.
+                left, right = (page.locator(sel).bounding_box() for sel in (".sub", ".controls"))
+                apart = left["x"] + left["width"] <= right["x"] or left["y"] >= right["y"] + right["height"]
+                inside = page.locator(".sub").evaluate("el=>[...el.children].every((c)=>c.getBoundingClientRect().right<=el.getBoundingClientRect().right+1)")
+                assert apart and inside, (width, left, right, inside)
+            for title, name in pages.items():
+                click(f'nav [title="{title}"]')
+                wait(".sub .tabs")
+                looks(tidy, name, (1280, 1101, 1001, 901, 770))
+            page.set_viewport_size({"width": 1280, "height": 900})
+            click('nav [title="用量概览"]')
+            tool("Claude Code")
+            wait('[data-total="1365"]')
+            tool("Codex")
+            wait('[data-total="740"]')
+            tool("全部")
+            wait('[data-total="2105"]')
+            click('.ranking .tabs button:last-child')
+            assert page.locator(".rankRow.item .rankName").all_inner_texts() == ["01\nClaude Code", "02\nCodex"], \
+                page.locator(".rankRow.item .rankName").all_inner_texts()
+            click(".rankRow.item")
+            wait('[data-total="1365"]')
+            expect(page.locator(".sub .tabs [aria-pressed=true]")).to_have_text("Claude Code")
+
+            # Both count in their own way, and the evidence says how.
+            click('nav [title="事件明细"]')
+            page.locator(".eventRow.item", has=page.get_by_text("210", exact=True)).evaluate("el=>el.click()")
+            evidence = dialog.inner_text()
+            for part in ("每次回答的用量", "Claude Code", "缓存写入", "最高（max）", "live-claude.jsonl"):
+                assert part in evidence, (part, evidence)
+            assert "基线" not in evidence and "累计" not in evidence, evidence
+            assert [t.split() for t in dialog.locator("tbody tr").all_inner_texts()] == [
+                ["输入", "200"], ["输出", "10"], ["缓存输入", "140"], ["缓存写入", "40"], ["推理输出", "—"]], \
+                dialog.locator("tbody").inner_text()
+            picture("claude-evidence")
+            page.keyboard.press("Escape")
+            tool("全部")
+            page.locator(".eventRow.item", has_text="Codex · Live").first.evaluate("el=>el.click()")
+            assert page.locator(".eventRow.item", has_text="Claude Code · Live").count()
+            assert "基线" in dialog.inner_text() and "Codex" in dialog.inner_text()
+            page.keyboard.press("Escape")
+
+            # One of them can be away without taking the other along.
+            click('nav [title="数据源"]')
+            source = page.locator(".source")
+            for part in (str(sessions), str(projects), "Codex · 2 份文件", "Claude Code · 5 份文件", "相邻累计值之差",
+                         "每次回答"):
+                assert part in source.inner_text(), (part, source.inner_text())
+            for log in Codex.logs:
+                log.close()
+            move(sessions, home / "away")
+            click('[aria-label="刷新"]')
+            alert = page.locator('[role="alert"]')
+            alert.filter(has_text="读不到 Codex 的日志").wait_for()
+            click('nav [title="实时监测"]')
+            page.get_by_text("暂时读不到 Codex 的日志").wait_for()
+            claude.prompt()
+            shows(claude, "正在调用 00:")
+            shows(codex, "正在调用")
+            move(home / "away", sessions)
+            page.get_by_text("暂时读不到 Codex 的日志").wait_for(state="detached")
+
+            # What was read before stays, until it is cleared. Then nothing speaks of the missing one.
+            def clear():
+                click('nav [title="数据源"]')
+                wait(".source .danger")
+                click(".source .danger")
+                click("dialog .danger")
+                wait('[data-total="0"]')
+            move(projects, claude_home / "away")
+            page.reload()
+            page.get_by_text("暂时读不到 Claude Code 的日志").wait_for()
+            overview(2105)
+            alert.filter(has_text="读不到 Claude Code 的日志，当前显示上一次完整结果").wait_for()
+            clear()
+            page.reload()
+            page.locator(".sub", has_text="Codex 会话").wait_for()
+            page.locator(".live .metric").first.wait_for()
+            # The background looks once a second, and until then the last view stays up.
+            page.locator("main", has_text="Claude").wait_for(state="detached")
+            overview(740)
+            assert not page.locator(".sub .tabs").count() and not alert.count()
+            assert page.locator(".ranking .tabs button").count() == 3
+            clear()
+            move(sessions, home / "away")
+            move(claude_home / "away", projects)
+            page.reload()
+            page.locator(".sub", has_text="Claude Code 会话").wait_for()
+            overview(1365)
+            assert "Codex" not in page.locator("main").inner_text()
+            move(home / "away", sessions)
+            click('nav [title="数据源"]')
+            click(".source .tools button:first-child")
+            wait('[data-total="2105"]')
+            clear()
+            assert not errors, errors
+            print("claude-ok")
 
         def check_rollback():
             """A rolled back conversation counts in full and shows its evidence."""
@@ -395,9 +919,13 @@ try:
             for log in logs:
                 log.unlink()
             print("rollback-ok")
-        if quota:
+        if several:
             wait(".sub")
-            check_quota()
+            check_sessions()
+            sys.exit()
+        if quota or both:
+            wait(".sub")
+            check_claude() if both else check_quota()
             page.evaluate("document.title='agentdesk-smoke-ok'")
             process.wait(8)
             sys.exit()
@@ -447,7 +975,7 @@ try:
             overview(0)
             wait('.empty')
             assert "合成样例" not in page.locator("body").inner_text()
-            assert "未加载本机 Codex 会话" in page.locator('[role="alert"]').inner_text()
+            assert "未加载本机会话" in page.locator('[role="alert"]').inner_text()
             write_session()
             click("nav button:last-child")
             wait(".source")
@@ -577,6 +1105,8 @@ try:
 finally:
     for log in Codex.logs:
         log.close()
+    for session in Claude.opened:
+        session.quit()
     if process.poll() is None:
         process.terminate()
         process.wait(8)

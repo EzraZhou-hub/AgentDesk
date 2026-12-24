@@ -1,4 +1,6 @@
 //! Read-only, full-scan ledger. No session contents are retained in the report.
+pub mod alerts;
+pub mod claude;
 mod input;
 pub mod live;
 pub mod quota;
@@ -8,13 +10,42 @@ mod report;
 use chrono::{Local, NaiveDate};
 use input::{Issue, Observation};
 pub use input::{Log, ReadMode, counterpart, discover};
-pub use report::{Day, Filter, Group, Query, Report, Totals};
+pub use report::{Day, Filter, Group, Query, Report, Totals, query};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap},
+    fs::File,
     io,
     path::PathBuf,
 };
+
+/// The tool that wrote a log.
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Tool {
+    #[default]
+    Codex,
+    Claude,
+}
+
+impl Tool {
+    /// As in reports.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+        }
+    }
+    /// As its maker writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Claude => "Claude Code",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Usage {
@@ -97,6 +128,7 @@ pub enum Status {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Event {
+    pub tool: Tool,
     pub file: PathBuf,
     pub line: usize,
     pub session: Option<String>,
@@ -108,6 +140,8 @@ pub struct Event {
     pub cumulative: Option<Usage>,
     pub derived_total: Option<u64>,
     pub last: Option<Usage>,
+    /// The part of the input that was written to the cache, if the log says so.
+    pub written: Option<u64>,
     pub baseline: Option<Usage>,
     pub baseline_line: Option<usize>,
     /// Set while the baseline is in an earlier log of the session.
@@ -120,6 +154,7 @@ pub struct Event {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Source {
+    pub tool: Tool,
     pub file: PathBuf,
     pub blake3: String,
     pub bytes: u64,
@@ -174,6 +209,7 @@ fn account(log: &Log, block: Option<&'static str>, events: &mut Vec<Event>) -> O
     let mut clean = block.is_none();
     for obs in &log.observations {
         let mut event = Event {
+            tool: Tool::Codex,
             file: log.path.clone(),
             line: obs.line,
             session: log.session.clone(),
@@ -185,6 +221,7 @@ fn account(log: &Log, block: Option<&'static str>, events: &mut Vec<Event>) -> O
             cumulative: obs.cumulative,
             derived_total: obs.cumulative.and_then(Usage::total),
             last: obs.last,
+            written: None,
             baseline: base,
             baseline_line: base.and(previous).map(|p| p.line),
             baseline_file: base.and(elsewhere).cloned(),
@@ -258,27 +295,47 @@ pub struct Ledger {
     synthetic: bool,
 }
 
+/// Every log below the roots, and the folders that the roots stand for.
+fn read_all<T>(
+    roots: &[PathBuf],
+    read: impl Fn(PathBuf, File) -> io::Result<T>,
+) -> io::Result<(Vec<PathBuf>, Vec<T>)> {
+    let roots: Vec<_> = roots
+        .iter()
+        .map(|p| p.canonicalize())
+        .collect::<io::Result<BTreeSet<_>>>()?
+        .into_iter()
+        .collect();
+    let logs = discover(&roots, || Ok(()))?
+        .into_iter()
+        .map(|path| {
+            let file = File::open(&path)?;
+            read(path, file)
+        })
+        .collect::<io::Result<_>>()?;
+    Ok((roots, logs))
+}
+
 impl Ledger {
     pub fn read(roots: &[PathBuf], synthetic: bool) -> io::Result<Self> {
-        let roots: Vec<_> = roots
-            .iter()
-            .map(|p| p.canonicalize())
-            .collect::<io::Result<BTreeSet<_>>>()?
-            .into_iter()
-            .collect();
-        let logs = discover(&roots, || Ok(()))?
-            .into_iter()
-            .map(|path| {
-                let file = std::fs::File::open(&path)?;
-                Log::read(path, file, synthetic, None, || Ok(())).map(|(log, _)| log)
-            })
-            .collect::<io::Result<Vec<_>>>()?;
+        let (roots, logs) = read_all(roots, |path, file| {
+            Log::read(path, file, synthetic, None, || Ok(())).map(|(log, _)| log)
+        })?;
         Ok(Self::from_logs(
             roots,
             logs,
             synthetic,
             Local::now().to_rfc3339(),
         ))
+    }
+
+    /// How many logs it goes by.
+    pub fn files(&self) -> usize {
+        self.sources.len()
+    }
+
+    pub fn scanned_at(&self) -> &str {
+        &self.scanned_at
     }
 
     pub fn from_logs(

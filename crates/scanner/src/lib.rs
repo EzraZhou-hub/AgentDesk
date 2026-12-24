@@ -1,16 +1,17 @@
 //! Local scan coordination and persistence. The ledger itself has no database dependency.
 pub mod live;
+mod registry;
 mod storage;
 
-use agentdesk_ledger::{Ledger, Log, ReadMode, counterpart, discover};
+use agentdesk_ledger::{Ledger, Log, ReadMode, Tool, claude, counterpart, discover};
 use anyhow::{Context, Result, ensure};
 use chrono::Local;
 use rusqlite::{Connection, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned, de::IgnoredAny};
 use std::{
     collections::BTreeSet,
     fs::File,
-    io,
+    io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -18,7 +19,108 @@ use std::{
     },
     thread::{self, JoinHandle},
 };
-use storage::{RULES, Store};
+use storage::Store;
+
+/// What is kept of one log between scans. Each tool has its own rules.
+pub(crate) trait Kind: Serialize + DeserializeOwned {
+    /// Raised whenever old records no longer fit.
+    const RULES: i64;
+    fn read(
+        path: PathBuf,
+        file: File,
+        synthetic: bool,
+        prior: Option<Self>,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<(Self, ReadMode)>;
+    fn path(&self) -> &Path;
+    fn bytes(&self) -> u64;
+    fn offset(&self) -> u64;
+    fn ledger(roots: Vec<PathBuf>, logs: Vec<Self>, synthetic: bool, scanned_at: String) -> Ledger;
+}
+
+impl Kind for Log {
+    const RULES: i64 = 4;
+    fn read(
+        path: PathBuf,
+        file: File,
+        synthetic: bool,
+        prior: Option<Self>,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<(Self, ReadMode)> {
+        Self::read(path, file, synthetic, prior, check)
+    }
+    fn path(&self) -> &Path {
+        self.path()
+    }
+    fn bytes(&self) -> u64 {
+        self.bytes()
+    }
+    fn offset(&self) -> u64 {
+        self.offset()
+    }
+    fn ledger(roots: Vec<PathBuf>, logs: Vec<Self>, synthetic: bool, scanned_at: String) -> Ledger {
+        Ledger::from_logs(roots, logs, synthetic, scanned_at)
+    }
+}
+
+impl Kind for claude::Log {
+    const RULES: i64 = 1;
+    fn read(
+        path: PathBuf,
+        file: File,
+        _: bool,
+        prior: Option<Self>,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<(Self, ReadMode)> {
+        Self::read(path, file, prior, check)
+    }
+    fn path(&self) -> &Path {
+        self.path()
+    }
+    fn bytes(&self) -> u64 {
+        self.bytes()
+    }
+    fn offset(&self) -> u64 {
+        self.offset()
+    }
+    fn ledger(roots: Vec<PathBuf>, logs: Vec<Self>, synthetic: bool, scanned_at: String) -> Ledger {
+        claude::ledger(roots, logs, synthetic, scanned_at)
+    }
+}
+
+/// The tool that wrote the logs in a folder, going by the first one that tells.
+pub fn recognize(root: &Path) -> io::Result<Option<Tool>> {
+    #[derive(Deserialize)]
+    struct Row {
+        payload: Option<IgnoredAny>,
+        #[serde(rename = "sessionId")]
+        session: Option<IgnoredAny>,
+    }
+    for path in discover(&[root.canonicalize()?], || Ok(()))? {
+        // Only Codex compresses its logs.
+        if path
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("zst"))
+        {
+            return Ok(Some(Tool::Codex));
+        }
+        // The first rows are enough, however long they are.
+        let mut rows = BufReader::new(File::open(path)?.take(4 << 20));
+        let mut row = Vec::new();
+        while rows.read_until(b'\n', &mut row)? > 0 {
+            match serde_json::from_slice(&row) {
+                Ok(Row {
+                    payload: Some(_), ..
+                }) => return Ok(Some(Tool::Codex)),
+                Ok(Row {
+                    session: Some(_), ..
+                }) => return Ok(Some(Tool::Claude)),
+                _ => row.clear(),
+            }
+        }
+    }
+    Ok(None)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -28,6 +130,7 @@ pub enum Mode {
 }
 
 pub struct Request {
+    pub tool: Tool,
     pub roots: Vec<PathBuf>,
     pub data_dir: PathBuf,
     pub synthetic: bool,
@@ -76,8 +179,11 @@ impl Cancel {
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Release);
     }
+    pub fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
     fn check(&self) -> io::Result<()> {
-        if self.0.load(Ordering::Acquire) {
+        if self.cancelled() {
             Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "扫描已取消，未提交新结果",
@@ -122,14 +228,14 @@ fn real_roots(bindings: &[Binding]) -> Vec<PathBuf> {
         .collect()
 }
 
-fn previous(
+fn previous<K: Kind>(
     db: &Connection,
     scope: &str,
     synthetic: bool,
     warning: Option<String>,
 ) -> Result<Outcome> {
     ensure!(
-        storage::compatible(db, scope)?,
+        storage::compatible::<K>(db, scope)?,
         "当前来源和解析规则没有已完成的扫描"
     );
     let (timestamp, roots): (String, String) = db.query_row(
@@ -140,12 +246,12 @@ fn previous(
     let bindings: Vec<Binding> = serde_json::from_str(&roots)?;
     let mut statement = db.prepare("SELECT snapshot FROM files WHERE scope=?1 ORDER BY path")?;
     let mut rows = statement.query([scope])?;
-    let mut logs = Vec::new();
+    let mut logs: Vec<K> = Vec::new();
     while let Some(row) = rows.next()? {
         logs.push(serde_json::from_slice(&row.get::<_, Vec<u8>>(0)?)?);
     }
     Ok(Outcome {
-        ledger: Ledger::from_logs(real_roots(&bindings), logs, synthetic, timestamp),
+        ledger: K::ledger(real_roots(&bindings), logs, synthetic, timestamp),
         info: ScanInfo {
             bindings,
             file_aliases: storage::file_aliases(db, scope)?,
@@ -164,7 +270,14 @@ impl Request {
         Job { cancel, thread }
     }
 
-    pub fn run(self, cancel: &Cancel, mut progress: impl FnMut(Progress)) -> Result<Outcome> {
+    pub fn run(self, cancel: &Cancel, progress: impl FnMut(Progress)) -> Result<Outcome> {
+        match self.tool {
+            Tool::Codex => self.scan::<Log>(cancel, progress),
+            Tool::Claude => self.scan::<claude::Log>(cancel, progress),
+        }
+    }
+
+    fn scan<K: Kind>(self, cancel: &Cancel, mut progress: impl FnMut(Progress)) -> Result<Outcome> {
         cancel.check()?;
         ensure!(!self.roots.is_empty(), "请显式选择至少一个来源目录");
         let data = self.data_dir.canonicalize().context("数据目录必须已存在")?;
@@ -175,7 +288,11 @@ impl Request {
             .map(std::path::absolute)
             .collect::<io::Result<BTreeSet<_>>>()?;
         // The exact authorization set and parsing mode form a separate cache scope.
-        let scope = serde_json::to_string(&(&selected, self.synthetic))?;
+        // Codex came first and has no name in it, which keeps its old caches good.
+        let scope = match self.tool {
+            Tool::Codex => serde_json::to_string(&(&selected, self.synthetic))?,
+            tool => serde_json::to_string(&(&selected, self.synthetic, tool))?,
+        };
         let mut bindings = Vec::new();
         let mut unavailable = None;
         for root in selected {
@@ -200,26 +317,26 @@ impl Request {
             }
         })?;
         if self.mode == Mode::Cached {
-            return previous(&store.db, &scope, self.synthetic, None);
+            return previous::<K>(&store.db, &scope, self.synthetic, None);
         }
         let attempt = if let Some(err) = unavailable {
             Err(err).context(SourceError)
         } else {
-            self.refresh(&mut store.db, &scope, bindings, cancel, &mut progress)
+            self.refresh::<K>(&mut store.db, &scope, bindings, cancel, &mut progress)
         };
         match attempt {
             Err(err) if err.is::<SourceError>() => {
                 cancel.check()?;
-                if !storage::compatible(&store.db, &scope)? {
+                if !storage::compatible::<K>(&store.db, &scope)? {
                     return Err(err);
                 }
-                previous(&store.db, &scope, self.synthetic, Some(format!("{err:#}")))
+                previous::<K>(&store.db, &scope, self.synthetic, Some(format!("{err:#}")))
             }
             outcome => outcome,
         }
     }
 
-    fn refresh(
+    fn refresh<K: Kind>(
         &self,
         db: &mut Connection,
         scope: &str,
@@ -237,12 +354,12 @@ impl Request {
             total,
         });
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let reuse = self.mode == Mode::Refresh && storage::compatible(&tx, scope)?;
+        let reuse = self.mode == Mode::Refresh && storage::compatible::<K>(&tx, scope)?;
         let mut counts = Counts::default();
         let mut logs = Vec::with_capacity(total);
         // A transaction is the staging batch. Even deletion stays invisible until commit.
         tx.execute_batch("CREATE TEMP TABLE seen(path TEXT PRIMARY KEY)")?;
-        let read = |path: &Path| -> Result<(String, Log, ReadMode)> {
+        let read = |path: &Path| -> Result<(String, K, ReadMode)> {
             let key = path.to_str().context("来源路径编码无效")?;
             let (file, id) = open_source(path, &roots).context(SourceError)?;
             let old = if reuse {
@@ -251,11 +368,11 @@ impl Request {
                 None
             };
             let before = file.metadata().context(SourceError)?;
-            let (log, mode) = Log::read(path.into(), file, self.synthetic, old, || cancel.check())
+            let (log, mode) = K::read(path.into(), file, self.synthetic, old, || cancel.check())
                 .context(SourceError)?;
             let (after, current_id) = open_source(path, &roots).context(SourceError)?;
             let after = after.metadata().context(SourceError)?;
-            // Codex can append at any time. The part that was read stays valid
+            // The tool can append at any time. The part that was read stays valid
             // and the next refresh picks up the rest.
             let intact = after.len() > before.len()
                 || (after.len() == before.len() && before.modified().ok() == after.modified().ok());
@@ -303,9 +420,14 @@ impl Request {
         let timestamp = Local::now().to_rfc3339();
         tx.execute(
             "INSERT OR REPLACE INTO scans VALUES(?1,?2,?3,?4)",
-            params![scope, RULES, timestamp, serde_json::to_string(&bindings)?],
+            params![
+                scope,
+                K::RULES,
+                timestamp,
+                serde_json::to_string(&bindings)?
+            ],
         )?;
-        let ledger = Ledger::from_logs(roots, logs, self.synthetic, timestamp);
+        let ledger = K::ledger(roots, logs, self.synthetic, timestamp);
         let file_aliases = storage::file_aliases(&tx, scope)?;
         progress(Progress::Committing);
         cancel.check()?;

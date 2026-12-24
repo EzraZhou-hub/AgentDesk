@@ -1,4 +1,4 @@
-# AgentDesk 0.2.0 试用反馈 / Trial feedback
+# AgentDesk 0.5.0 试用反馈 / Trial feedback
 
 只记录操作体验，无需填写个人数据。 / Report usability only. Do not include personal data.
 
@@ -13,6 +13,11 @@
 | 能否核对用量来源 / Verified usage | |
 | 剩余额度与官方客户端是否一致 / Quota matched the official client | |
 | 能否区分 Token 用量和剩余额度 / Told tokens and quota apart | |
+| 用的是 Codex、Claude Code 还是两个都用 / Codex, Claude Code or both | |
+| 能否分清两边的会话和用量 / Told the sessions and tokens of the two apart | |
+| 多个会话时能否快速找到要处理的那个 / Found the session that needed attention | |
+| 通知有无误报、漏报或重复 / False, missing or repeated notifications | |
+| 单击后是否回到正确的会话 / A click led to the right session | |
 | 最先卡住的操作 / First point of friction | |
 | 误解的文字或数字 / Confusing label or number | |
 | 最想改进的一点 / Most useful improvement | |

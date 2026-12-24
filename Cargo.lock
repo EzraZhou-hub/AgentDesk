@@ -14,14 +14,16 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "chrono",
+ "memchr",
  "serde",
  "serde_json",
+ "tempfile",
  "zstd",
 ]
 
 [[package]]
 name = "agentdesk-probe"
-version = "0.2.0"
+version = "0.5.0"
 dependencies = [
  "agentdesk-ledger",
  "agentdesk-scanner",

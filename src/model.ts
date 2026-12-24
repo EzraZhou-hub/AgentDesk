@@ -1,3 +1,7 @@
+export type Tool = 'codex' | 'claude';
+/** As their makers write them. */
+export const toolNames: Record<Tool, string> = { codex: 'Codex', claude: 'Claude Code' };
+
 export type Totals = {
   total: number;
   input: number;
@@ -10,7 +14,7 @@ export type Group = { name: string | null; usage: Totals; reasoning_efforts?: (s
 
 const efforts = new Map([
   ['none', '关闭'], ['minimal', '最低'], ['low', '低'],
-  ['medium', '中'], ['high', '高'], ['xhigh', '超高'],
+  ['medium', '中'], ['high', '高'], ['xhigh', '超高'], ['max', '最高'],
 ]);
 const effortOrder = [...efforts.keys()];
 
@@ -37,6 +41,7 @@ export type Counts = {
   total_tokens: number | null;
 };
 export type Row = {
+  tool: Tool;
   file: string;
   line: number;
   timestamp: string | null;
@@ -52,6 +57,8 @@ export type Row = {
   cumulative: Counts | null;
   baseline: Counts | null;
   last: Counts | null;
+  /** The part of the input that went to the cache, if the log says so. */
+  written: number | null;
   delta: Counts | null;
   derived_total: number | null;
 };
@@ -68,6 +75,7 @@ export type Report = {
   projects: Group[];
   models: Group[];
   sessions: Group[];
+  tools: Group[];
   scanned_at: string;
   synthetic: boolean;
   included: number;
@@ -80,49 +88,84 @@ export type Report = {
   damaged: number;
   roots: string[];
 };
+/** The logs of one tool, as of the last scan. */
+export type Connection = {
+  tool: Tool;
+  files: number;
+  scanned_at: string;
+  cache: {
+    bindings: { selected: string; resolved: string }[];
+    warning: string | null;
+    counts: { full: number; appended: number; unchanged: number; removed: number };
+  };
+};
 export type Result = {
   report: Report;
+  connected: Connection[];
   files: number;
   count: number;
   trend: Day[];
   today: string;
   zone: string;
   data: string;
-  cache: null | {
-    bindings: { selected: string; resolved: string }[];
-    status: string;
-    warning: string | null;
-    counts: { full: number; appended: number; unchanged: number; removed: number };
-  };
 };
+/** What a session is doing, from what needs the user most to what is over. */
+export type State = 'approval' | 'asking' | 'failed' | 'running' | 'stalled' | 'interrupted' | 'finished' | 'idle';
 export type LiveModel = {
   model: string | null;
   reasoning_effort: string | null;
-  state: 'running' | 'stalled' | 'idle';
+  state: State;
   since: string;
   sessions: number;
   turn: Totals | null;
   last: Counts | null;
   context: number | null;
 };
+/** One session. The first model is its own, the others are those of its helpers. */
+export type Task = {
+  tool: Tool;
+  id: string | null;
+  client: 'desktop' | 'cli' | 'editor' | 'unknown';
+  project: string | null;
+  opened: string | null;
+  /** Only there if the user wants to see it. */
+  name: string | null;
+  log: string | null;
+  state: State;
+  since: string;
+  started: string | null;
+  seen: string;
+  failure: 'quota' | 'context' | 'network' | 'login' | 'busy' | 'other' | null;
+  /** When the limit is lifted that it failed for. */
+  resets: string | null;
+  models: LiveModel[];
+};
 /** One subscription window. `left` is unknown once it has reset. */
 export type QuotaWindow = { minutes: number; left: number | null; resets: string };
 export type Quota = { seen: string; stale: boolean; windows: QuotaWindow[] };
+/** Something worth a word, about a session or about a subscription window. */
+export type Alert = { at: string; task?: Task; quota?: QuotaWindow };
 export type LiveView = {
   now: string;
+  /** Those that are followed, and those of them whose logs cannot be read right now. */
+  tools: Tool[];
+  offline: Tool[];
   finished: number;
   unreadable: number;
   quota?: Quota | null;
   today: Totals;
   recent: Totals;
-  workspaces: { project: string | null; state: LiveModel['state']; models: LiveModel[] }[];
+  split: { tool: Tool; today: Totals; recent: Totals }[];
+  tasks: Task[];
+  /** Those of the last moments. */
+  alerts: Alert[];
   chart: { model: string | null; minutes: number[] }[];
   calls: { time: string; project: string | null; model: string | null; usage: Counts }[];
 };
 export type Section = 'live' | 'overview' | 'events' | 'files';
 export type Dimension = 'project' | 'model' | 'session';
 export type Filters = Partial<Record<Dimension, string | null> & { day: string }>;
-export const labels = { project: '项目', model: '模型', session: '会话', day: '日期' };
+export const labels = { project: '项目', model: '模型', session: '会话', day: '日期', tool: '工具' };
 export const statuses = {
   all: '全部',
   included: '已纳入',
@@ -132,6 +175,9 @@ export const statuses = {
 };
 export const rules: Record<string, string> = {
   cumulative_delta: '相邻累计值之差',
+  answer_usage: '每次回答的用量',
+  partial_answer: '回答没有写完，输出只记到开头',
+  copied_history: '另一份日志已计入',
   missing_baseline: '缺少初始基线',
   unknown_inheritance: '继承量未知',
   overlapping_session: '同一会话记录分歧',

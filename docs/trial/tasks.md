@@ -1,25 +1,33 @@
 # AgentDesk · 使用检查 / Quick check
 
-1. 安装后从开始菜单打开 AgentDesk，查看是否识别到 Codex 会话。若没有日志，应显示空状态。
-2. 在 Codex 中开始一轮对话，查看「实时监测」是否出现对应的工作空间和模型，用量是否在每次调用后增加，结束后状态是否改变。
-3. 关闭窗口，在 Codex 中再开始一轮，查看屏幕顶部的灵动岛是否显示工作空间、本轮用量和用时。把鼠标停在上面查看明细，把它拖到别处，再单击它打开窗口。
+1. 安装后从开始菜单打开 AgentDesk，查看是否识别到 Codex 和 Claude Code 会话。若没有日志，应显示空状态。
+2. 在 Codex 中开始一轮对话，查看「实时监测」是否出现对应的会话和模型，用量是否在每次调用后增加，结束后状态是否改变。
+3. 关闭窗口，在 Codex 中再开始一轮，查看屏幕顶部的灵动岛是否显示项目、本轮用量和用时。把鼠标停在上面查看明细，把它拖到别处，再单击会话以外的地方打开窗口。
 4. 打开「用量概览」。有可确认的用量时，点击近 7 天用量图中的峰值，查看当天的项目排行。切换到会话，打开一条事件核对计数变化。
 5. 点击刷新。如日志未变化，确认总量也不变。请勿发送日志、路径或私人截图。
 
 6. 从主窗口和托盘分别打开设置，切换主题和灵动岛大小，修改空闲显示和结束提示。退出后再打开，检查是否保留。测试拖到副屏、移回主屏及恢复默认设置。
 7. 如愿意测试开机自启，开启后重新登录 Windows，检查托盘中只有一个实例且不弹出主窗口。手动启动应恢复窗口。测试后关闭开机自启。
 8. 在 Codex 中完成一次调用，把「订阅额度」的剩余比例和重置时间与官方客户端显示的对照。停用 15 分钟后，检查是否标明「可能过时」。
+9. 在同一项目里同时开始两个 Codex 会话，查看两行能否分清，状态和用量是否各归各的。
+10. 在设置里发送一条测试通知。再切换到别的程序，让一轮持续 1 分钟以上，结束时应弹出一次通知。Codex 提问或等待批准时，灵动岛应变为黄点。打开免打扰后重复一次，应当不弹通知。
+11. 单击灵动岛卡片里的会话，检查是否回到对应的会话。如用命令行，分别在终端开着一个和几个标签页时单击，后者应打开详情并写明原因。
+12. 如使用 Claude Code，开始一轮对话，查看「实时监测」是否出现写着 Claude Code 的会话，提问、等待批准和结束时状态是否跟着变。在「用量概览」标题下方切换「全部」「Codex」「Claude Code」，后两项之和应等于全部。单击 Claude 桌面版的会话，应切换到 Claude 窗口。
 
 ## English
 
-1. Open AgentDesk from Start. Check that it detects your Codex sessions or shows an empty dashboard if no logs are available.
-2. Start a Codex turn. Check that 实时监测 shows its workspace and model, that the tokens grow after each call, and that the state changes when the turn ends.
-3. Close the window and start another Codex turn. Check that the island at the top of the screen shows the workspace, the tokens and the duration. Rest the pointer on it for details, drag it elsewhere, then click it to open the window.
+1. Open AgentDesk from Start. Check that it detects your Codex and Claude Code sessions or shows an empty dashboard if no logs are available.
+2. Start a Codex turn. Check that 实时监测 shows its session and model, that the tokens grow after each call, and that the state changes when the turn ends.
+3. Close the window and start another Codex turn. Check that the island at the top of the screen shows the project, the tokens and the duration. Rest the pointer on it for details, drag it elsewhere, then click it beside the sessions to open the window.
 4. Open 用量概览. With confirmed usage, select the busiest day, review the project ranking, then open a session and inspect an event.
 5. Refresh. With unchanged logs the total should stay the same. Keep your logs, paths and screenshots private.
 
 6. Open settings from the sidebar and tray. Check theme, strip size, idle visibility and completion duration after restarting. Move the island between screens, recenter it and restore its defaults.
 7. Optionally enable 开机自启, sign back into Windows and verify one tray instance without a main window. Launch manually to restore the window, then disable 开机自启.
 8. After a Codex call, compare the quota left and the reset times under 订阅额度 with the official client. Leave Codex idle for 15 minutes and check that 可能过时 appears.
+9. Start two Codex sessions in the same project. Check that you can tell the two rows apart and that each has its own state and tokens.
+10. Send a test notification from the settings. Switch to another program and let a turn run for more than a minute. One notification should appear when it ends. When Codex asks something or waits for an approval, the dot on the island should turn yellow. Repeat with 免打扰 on. No notification should appear.
+11. Click a session on the island card and check that it leads to that session. With the command line, try it with one terminal tab and with several. In the second case the details should open and say why.
+12. If you use Claude Code, start a turn. Check that 实时监测 shows a session marked Claude Code and that its state follows when it asks something, waits for an approval or ends. Switch between 全部, Codex and Claude Code below the title of 用量概览. The last two should add up to the first. Click a session of the Claude app and check that its window comes to the front.
 
 [匿名反馈 / Feedback](feedback.md)

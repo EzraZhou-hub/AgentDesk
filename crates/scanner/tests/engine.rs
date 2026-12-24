@@ -296,6 +296,34 @@ fn cli_names_the_log_that_holds_the_baseline() {
 }
 
 #[test]
+fn cli_reads_claude_logs_by_their_own_rules() {
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_agentdesk-ledger"))
+            .args(args)
+            .arg(fixture("claude"))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let report: serde_json::Value = serde_json::from_str(&run(&["--claude"])).unwrap();
+    assert_eq!(report["confirmed"]["total"], 985);
+    assert_eq!(report["tools"][0]["name"], "claude");
+    let text = run(&["--claude", "--text"]);
+    for label in [
+        "确认用量  985  输入 855  输出 130  缓存输入 445  推理输出 24",
+        "纳入 4 条  待核对 0 条  排除 2 条",
+        "纳入  260  每次回答的用量",
+        "第 3 行  输入 210  输出 50  缓存写入 200",
+        "排除  —  另一份日志已计入",
+        "复制的历史  ",
+    ] {
+        assert!(text.contains(label), "{label}\n{text}");
+    }
+    assert!(!text.contains("共享前缀") && !text.contains("输入差"));
+}
+
+#[test]
 fn cli_rejects_conflicting_and_invalid_flags() {
     for args in [
         &["--days", "0"][..],

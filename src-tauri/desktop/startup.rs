@@ -64,17 +64,25 @@ fn shortcut(
     Ok(false)
 }
 
+/// What the shell wants of the threads that call it.
+pub struct Apartment;
+
+impl Apartment {
+    pub fn enter() -> windows::core::Result<Self> {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+        Ok(Self)
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() }
+    }
+}
+
 impl Startup {
     fn update(&self, enabled: Option<bool>) -> Result<bool, String> {
-        struct Apartment;
-        impl Drop for Apartment {
-            fn drop(&mut self) {
-                unsafe { CoUninitialize() }
-            }
-        }
-        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() }
-            .map_err(|e| e.to_string())?;
-        let _guard = Apartment;
+        let _apartment = Apartment::enter().map_err(|e| e.to_string())?;
         let dir = match &self.test_dir {
             Some(path) => path.clone(),
             None => startup_dir().map_err(|e| e.to_string())?,

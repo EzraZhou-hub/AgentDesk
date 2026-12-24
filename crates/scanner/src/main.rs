@@ -29,7 +29,7 @@ fn listen_for_cancel(cancel: agentdesk_scanner::Cancel) {
     }
 }
 
-use agentdesk_ledger::{Filter, Ledger, Query};
+use agentdesk_ledger::{Filter, Ledger, Query, Tool, claude};
 use chrono::{Days, Local, NaiveDate};
 use std::{
     env,
@@ -39,6 +39,7 @@ use std::{
 
 const HELP: &str = "agentdesk-ledger [选项] <目录> [目录...]
 只读扫描 JSONL 及 Codex 压缩的 .jsonl.zst。默认输出 JSON，未指定日期时统计所有日期。
+  --claude                     目录中是 Claude Code 的日志，不加时按 Codex 日志读取
   --data-dir <目录>            启用 SQLite，数据目录须已存在且与来源分离
   --progress                   在标准错误中显示扫描进度，Ctrl+C 可取消
   --rebuild                    忽略旧记录，完整重建本次范围
@@ -65,6 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut mode = Mode::Refresh;
     let (mut clear, mut progress) = (false, false);
     let (mut synthetic, mut as_text) = (false, false);
+    let mut tool = Tool::Codex;
     while let Some(arg) = args.next() {
         let mut value = || {
             args.next()
@@ -88,6 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("--clear-cache") => clear = true,
             Some("--synthetic") => synthetic = true,
             Some("--text") => as_text = true,
+            Some("--claude") => tool = Tool::Claude,
             Some("--day") if end.is_none() => {
                 let day = value()?;
                 end = Some(if day == "today" {
@@ -143,6 +146,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (ledger, cache) = if let Some(data_dir) = data_dir {
         let job = Request {
+            tool,
             roots,
             synthetic,
             data_dir,
@@ -166,6 +170,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("注意：{warning}。显示上次完整结果，本轮未更新。");
         }
         (outcome.ledger, Some(outcome.info))
+    } else if tool == Tool::Claude {
+        (claude::read(&roots, synthetic)?, None)
     } else {
         (Ledger::read(&roots, synthetic)?, None)
     };

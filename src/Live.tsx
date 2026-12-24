@@ -1,8 +1,11 @@
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Icon, scaleLabel } from './Charts';
-import { type Counts, type LiveModel, type LiveView, type Quota, type Totals, effortLabel, leaf, num, path } from './model';
+import {
+  type Counts, type LiveView, type Quota, type Task, type Totals, effortLabel, leaf, num, path, toolNames,
+} from './model';
 import { level, moment, percentLeft, until, windowName } from './quota';
+import { keyOf, label, status, waits } from './sessions';
 
 /** Which model holds which chart color. Free places are undefined. */
 type Colors = (string | null | undefined)[];
@@ -12,7 +15,7 @@ type Paint = (model: string | null) => string;
 /** A model keeps its color for as long as it is on the page. */
 function assign(colors: Colors, view: LiveView | null): Colors {
   const shown = new Set(
-    view && [...view.chart, ...view.workspaces.flatMap((w) => w.models), ...view.calls].map((m) => m.model),
+    view && [...view.chart, ...view.tasks.flatMap((t) => t.models), ...view.calls].map((m) => m.model),
   );
   const next = colors.map((m) => (m !== undefined && shown.has(m) ? m : undefined));
   for (const model of shown) {
@@ -47,62 +50,63 @@ export function useLive() {
   return live;
 }
 
-export function elapsed(ms: number) {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  const two = (n: number) => String(n).padStart(2, '0');
-  const tail = two(Math.floor(s / 60) % 60) + ':' + two(s % 60);
-  return s < 3600 ? tail : Math.floor(s / 3600) + ':' + tail;
-}
-
-export function activity({ state, since, turn }: LiveModel, now: string) {
-  const ms = Date.parse(now) - Date.parse(since);
-  const minutes = Math.floor(ms / 60000);
-  if (state === 'running') return '正在调用 ' + elapsed(ms);
-  if (state === 'stalled') return `可能已中断 · ${minutes} 分钟没有新记录`;
-  return (minutes < 1 ? '刚刚' : minutes + ' 分钟前') + (turn ? '结束' : '有调用');
-}
-
 const split = (t: Totals) => `输入 ${num(t.input)} · 输出 ${num(t.output)}`;
+/** Nothing has to be told apart while there is only one. */
+export const several = (view: LiveView) => view.tools.length > 1;
+/** What each tool has of a total. */
+const shares = (view: LiveView, of: 'today' | 'recent') => several(view) && (
+  <small className="shares">
+    {view.split.map((part, i) => (
+      <Fragment key={part.tool}>{i > 0 && ' · '}<span>{toolNames[part.tool]} {num(part[of].total)}</span></Fragment>
+    ))}
+  </small>
+);
 const tokens = (c: Counts) => c.input_tokens + c.output_tokens;
 
 function Tiles({ view }: { view: LiveView }) {
-  const spaces = view.workspaces.filter((w) => w.state === 'running');
-  const models = spaces.flatMap((w) => w.models).filter((m) => m.state === 'running');
-  const sessions = models.reduce((n, m) => n + m.sessions, 0);
+  const running = view.tasks.filter((t) => t.state === 'running');
+  const models = new Set(running.flatMap((t) => t.models).filter((m) => m.state === 'running').map((m) => m.model));
+  const waiting = view.tasks.filter(waits).length;
   const tiles = [
-    { title: '正在调用', icon: 'bolt', value: spaces.length, unit: '个空间',
-      detail: sessions ? `${new Set(models.map((m) => m.model)).size} 个模型 · ${sessions} 个会话` : '没有进行中的调用' },
-    { title: '近 5 分钟', icon: 'timer', value: view.recent.total, detail: split(view.recent) },
-    { title: '今日', icon: 'chart-bar', value: view.today.total, detail: split(view.today) },
+    { title: '正在调用', icon: 'bolt', value: running.length, unit: '个会话',
+      detail: [waiting && waiting + ' 个等你处理', models.size && models.size + ' 个模型'].filter(Boolean).join(' · ')
+        || '没有进行中的调用' },
+    { title: '近 5 分钟', icon: 'timer', value: view.recent.total, detail: split(view.recent),
+      more: shares(view, 'recent') },
+    { title: '今日', icon: 'chart-bar', value: view.today.total, detail: split(view.today),
+      more: shares(view, 'today') },
   ];
   return (
     <div className="metrics">
-      {tiles.map(({ title, icon, value, unit, detail }) => (
+      {tiles.map(({ title, icon, value, unit, detail, more }) => (
         <div className="card metric" key={title}>
           <span><Icon id={icon} />{title}</span>
           <strong className={num(value).length > 10 ? 'longValue' : undefined}>
             {num(value)}{unit && <small>{unit}</small>}
           </strong>
           <small>{detail}</small>
+          {more}
         </div>
       ))}
     </div>
   );
 }
 
-function Workspaces({ view, paint }: { view: LiveView; paint: Paint }) {
-  if (!view.workspaces.length) {
+function Sessions({ view, paint, open }: { view: LiveView; paint: Paint; open: (task: Task) => void }) {
+  if (!view.tasks.length) {
     return (
       <section className="card">
-        <h2>工作空间</h2>
-        <p className="noMatches">近 30 分钟没有调用。Codex 开始工作后会自动出现在这里。</p>
+        <h2>会话</h2>
+        <p className="noMatches">
+          近 30 分钟没有调用。{view.tools.map((tool) => toolNames[tool]).join(' 或 ')} 开始工作后会自动出现在这里。
+        </p>
       </section>
     );
   }
   return (
     <section className="card">
-      <h2>工作空间</h2>
-      <table className="spaces">
+      <h2>会话</h2>
+      <table className="sessions">
         <thead>
           <tr>
             <th scope="col">模型</th>
@@ -111,28 +115,32 @@ function Workspaces({ view, paint }: { view: LiveView; paint: Paint }) {
             <th scope="col" title="最近一次调用占模型上下文窗口的比例">上下文</th>
           </tr>
         </thead>
-        {view.workspaces.map(({ project, state, models }) => (
-          <tbody key={project ?? ''} data-state={state}>
+        {view.tasks.map((task) => (
+          <tbody key={keyOf(task)} data-state={task.state}>
             <tr>
               <th colSpan={4} scope="rowgroup">
-                <div className="space" title={path(project ?? '未知')}>
+                <button title={path(task.project ?? '未知') + ' · 查看会话详情'} onClick={() => open(task)}>
                   <Icon id="folder-fill" />
-                  <b>{leaf(project)}</b>
-                  <small>{path(project ?? '')}</small>
-                  <span className="state">{activity(models[0], view.now)}</span>
-                </div>
+                  <b>{leaf(task.project)}</b>
+                  <small>
+                    {[several(view) && toolNames[task.tool], label(task, view.now), path(task.project ?? '')]
+                      .filter(Boolean).join(' · ')}
+                  </small>
+                  <span className="state">{status(task, view.now)}</span>
+                  <Icon id="chevron-right" />
+                </button>
               </th>
             </tr>
-            {models.map((m) => (
-              <tr key={JSON.stringify([m.model, m.reasoning_effort])}>
+            {task.models.map((m, i) => (
+              <tr key={i && JSON.stringify([m.model, m.reasoning_effort])}>
                 <th scope="row" title={m.model ?? undefined}>
                   <i style={{ background: paint(m.model) }} />
                   {m.model ?? '未知模型'}
                   <small>
                     {[
                       m.reasoning_effort && '思考强度 ' + effortLabel(m.reasoning_effort),
-                      m.sessions > 1 && m.sessions + ' 个会话',
-                      m.state !== state && activity(m, view.now),
+                      i > 0 && (m.sessions > 1 ? m.sessions + ' 个子会话' : '子会话'),
+                      m.state !== task.state && status({ ...m, tool: task.tool }, view.now),
                     ].filter(Boolean).join(' · ')}
                   </small>
                 </th>
@@ -279,15 +287,21 @@ function Calls({ view, paint }: { view: LiveView; paint: Paint }) {
   );
 }
 
-export function LivePage({ live: { view, colors, error }, busy, connect }: {
+export function LivePage({ live: { view, colors, error }, busy, connect, open }: {
   live: Live;
   busy: boolean;
   connect: (action: 'auto' | 'choose') => void;
+  open: (task: Task) => void;
 }) {
   const paint: Paint = (model) => `var(--live-${(colors.indexOf(model) + 5) % 5})`;
   return (
     <div className="live">
       {error && <div className="banner warning" role="alert">暂时读不到日志，正在重试。{error}</div>}
+      {!!view?.offline.length && (
+        <div className="banner warning" role="alert">
+          暂时读不到 {view.offline.map((tool) => toolNames[tool]).join('、')} 的日志，正在重试。其余照常更新。
+        </div>
+      )}
       {!!view?.unreadable && (
         <div className="banner warning" role="status">{view.unreadable} 份日志暂时读不到，下面的数字可能偏低。</div>
       )}
@@ -295,7 +309,7 @@ export function LivePage({ live: { view, colors, error }, busy, connect }: {
         <>
           {!!view.quota?.windows.length && <Limits quota={view.quota} now={view.now} />}
           <Tiles view={view} />
-          <Workspaces view={view} paint={paint} />
+          <Sessions view={view} paint={paint} open={open} />
           <Minutes view={view} colors={colors} paint={paint} />
           {view.calls.length > 0 && <Calls view={view} paint={paint} />}
           <footer>
@@ -306,10 +320,10 @@ export function LivePage({ live: { view, colors, error }, busy, connect }: {
       {view === null && !busy && (
         <section className="card empty">
           <Icon id="tray" />
-          <h2>尚未加载 Codex 日志</h2>
-          <p>自动查找本机 Codex 会话，或选择存放 JSONL 日志的文件夹。</p>
+          <h2>尚未加载日志</h2>
+          <p>自动查找本机的 Codex 和 Claude Code 会话，或选择存放 JSONL 日志的文件夹。</p>
           <div className="emptyActions">
-            <button className="primary" onClick={() => connect('auto')}>自动识别 Codex</button>
+            <button className="primary" onClick={() => connect('auto')}>自动识别</button>
             <button className="link" onClick={() => connect('choose')}><Icon id="folder" />选择日志目录</button>
           </div>
         </section>

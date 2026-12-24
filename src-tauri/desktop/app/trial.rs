@@ -1,5 +1,6 @@
-use super::*;
+use super::{sources::Source, *};
 use agentdesk_ledger::Filter;
+use agentdesk_scanner::{Mode, Progress, Request};
 use std::{collections::BTreeMap, fs, io::Write, time::Instant};
 
 const MARKERS: [&str; 3] = [
@@ -65,6 +66,7 @@ fn trial_10k() {
         fs::write(path(i), log).unwrap();
     }
     let request = |mode| Request {
+        tool: Tool::Codex,
         roots: vec![src.clone()],
         data_dir: data.clone(),
         synthetic: false,
@@ -78,16 +80,17 @@ fn trial_10k() {
             start.elapsed().as_millis(),
             out.info.counts
         );
-        Snapshot {
+        Source {
+            tool: Tool::Codex,
+            root: src.clone(),
             ledger: out.ledger,
-            cache: Some(out.info),
-            root: Some(src.clone()),
+            cache: out.info,
         }
     };
     println!("source_bytes={bytes}");
     let before = inventory(&src);
     let first = run(Mode::Refresh);
-    assert_eq!(first.cache.as_ref().unwrap().counts.full, 10000);
+    assert_eq!(first.cache.counts.full, 10000);
     assert_eq!(
         first
             .ledger
@@ -99,7 +102,7 @@ fn trial_10k() {
     );
     drop(first);
     let again = run(Mode::Refresh);
-    assert_eq!(again.cache.unwrap().counts.unchanged, 10000);
+    assert_eq!(again.cache.counts.unchanged, 10000);
     drop(again.ledger);
     assert_eq!(inventory(&src), before);
     println!("cache_bytes={}", inspect(&data));
@@ -131,8 +134,8 @@ fn trial_10k() {
         7_000_000
     );
     let changed = run(Mode::Refresh);
-    assert_eq!(changed.cache.as_ref().unwrap().counts.appended, 100);
-    let report = |s: &Snapshot| {
+    assert_eq!(changed.cache.counts.appended, 100);
+    let report = |s: &Source| {
         let mut r = s.ledger.query(Query::default()).unwrap();
         assert_eq!(
             (r.confirmed.total, r.included, r.review),
@@ -143,8 +146,8 @@ fn trial_10k() {
     };
     let digest = report(&changed);
     drop(changed);
-    let cached = run(Mode::Cached);
-    assert_eq!(report(&cached), digest);
+    let cached = vec![Arc::new(run(Mode::Cached))];
+    assert_eq!(report(&cached[0]), digest);
     for (name, model, total) in [
         ("all", Filter::Any, 7_015_000),
         ("model", Filter::Exact("model-1".into()), 1_403_000),
@@ -153,6 +156,7 @@ fn trial_10k() {
         for _ in 0..10 {
             let start = Instant::now();
             let view = View {
+                tool: None,
                 range: Query {
                     model: model.clone(),
                     ..Default::default()

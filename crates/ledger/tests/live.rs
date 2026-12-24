@@ -1,4 +1,4 @@
-use agentdesk_ledger::live::{Live, Session, State, current, stamp, summarize};
+use agentdesk_ledger::live::{Client, Failure, Live, Session, State, current, stamp, summarize};
 use chrono::{DateTime, Local, TimeDelta, TimeZone};
 use serde_json::{Value, json};
 
@@ -29,14 +29,18 @@ fn usage(input: u64) -> Value {
         "reasoning_output_tokens": 0, "total_tokens": input})
 }
 
-fn open(id: &str) -> Session {
+fn header(meta: Value) -> Session {
     let mut s = Session::default();
-    s.apply(&row(
-        at(1, 9, 0),
-        "session_meta",
-        json!({"id": id, "cwd": DESK}),
-    ));
+    s.apply(&row(at(1, 9, 0), "session_meta", meta));
     s
+}
+
+fn open(id: &str) -> Session {
+    header(json!({"id": id, "cwd": DESK}))
+}
+
+fn helper(id: &str, parent: &str) -> Session {
+    header(json!({"id": id, "cwd": DESK, "parent_thread_id": parent}))
 }
 
 fn start(s: &mut Session, time: DateTime<Local>, turn: &str, model: &str, effort: &str) {
@@ -63,6 +67,32 @@ fn end(s: &mut Session, time: DateTime<Local>, kind: &str, turn: &str) -> bool {
     s.apply(&event(time, json!({"type": kind, "turn_id": turn})))
 }
 
+fn tool(s: &mut Session, time: DateTime<Local>, call: &str, name: &str, text: &str) {
+    let (kind, key) = match name {
+        "exec" | "apply_patch" => ("custom_tool_call", "input"),
+        _ => ("function_call", "arguments"),
+    };
+    s.apply(&row(
+        time,
+        "response_item",
+        json!({"type": kind, "name": name, "call_id": call, key: text}),
+    ));
+}
+
+fn output(s: &mut Session, time: DateTime<Local>, call: &str, text: &str) {
+    s.apply(&row(
+        time,
+        "response_item",
+        json!({"type": "function_call_output", "call_id": call, "output": text}),
+    ));
+}
+
+/// What the only session is doing, and since when.
+fn doing(s: &Session, now: DateTime<Local>) -> Option<(State, DateTime<Local>)> {
+    let live = summarize([s], now);
+    live.tasks.first().map(|t| (t.state, t.since))
+}
+
 fn chart_total(live: &Live) -> u128 {
     live.chart.iter().flat_map(|s| &s.minutes).sum()
 }
@@ -73,10 +103,11 @@ fn a_turn_is_running_until_its_end_record() {
     let mut s = open("a");
     start(&mut s, t, "t1", "gpt-x", "high");
     let live = summarize([&s], after(t, 5));
-    let space = &live.workspaces[0];
-    assert_eq!(space.project.as_deref(), Some(DESK));
-    assert_eq!((space.state, space.since), (State::Running, t));
-    let model = &space.models[0];
+    let task = &live.tasks[0];
+    assert_eq!(task.id.as_deref(), Some("a"));
+    assert_eq!(task.project.as_deref(), Some(DESK));
+    assert_eq!((task.state, task.since), (State::Running, t));
+    let model = &task.models[0];
     assert_eq!(model.model.as_deref(), Some("gpt-x"));
     assert_eq!(model.reasoning_effort.as_deref(), Some("high"));
     assert_eq!((model.sessions, model.last), (1, None));
@@ -84,21 +115,23 @@ fn a_turn_is_running_until_its_end_record() {
 
     call(&mut s, after(t, 10), 400, 400);
     let live = summarize([&s], after(t, 12));
-    let model = &live.workspaces[0].models[0];
+    assert_eq!(live.tasks[0].seen, after(t, 10));
+    let model = &live.tasks[0].models[0];
     assert_eq!(model.turn.as_ref().unwrap().total, 400);
     assert_eq!(model.last.unwrap().input_tokens, 400);
     assert_eq!(model.context, Some(0.4));
     assert_eq!(live.recent.total, 400);
     let json = serde_json::to_value(&live).unwrap();
-    assert_eq!(json["workspaces"][0]["state"], "running");
+    assert_eq!(json["tasks"][0]["state"], "running");
     assert_eq!(json["calls"][0]["usage"]["cached_input_tokens"], 200);
 
-    for (kind, turn) in [("task_complete", "t1"), ("turn_aborted", "t2")] {
+    for (kind, turn, state) in [
+        ("task_complete", "t1", State::Finished),
+        ("turn_aborted", "t2", State::Interrupted),
+    ] {
         assert!(end(&mut s, after(t, 100), kind, turn));
         assert!(!end(&mut s, after(t, 101), kind, turn), "ends only once");
-        let live = summarize([&s], after(t, 130));
-        let space = &live.workspaces[0];
-        assert_eq!((space.state, space.since), (State::Idle, after(t, 100)));
+        assert_eq!(doing(&s, after(t, 130)), Some((state, after(t, 100))));
         start(&mut s, after(t, 60), "t2", "gpt-x", "high");
     }
 }
@@ -116,11 +149,11 @@ fn a_new_turn_replaces_one_that_never_ended() {
         "too late"
     );
     let live = summarize([&s], after(t, 70));
-    let space = &live.workspaces[0];
-    assert_eq!(space.state, State::Running);
-    assert_eq!((space.since, space.models.len()), (after(t, 60), 1));
-    assert_eq!(space.models[0].model.as_deref(), Some("gpt-y"));
-    assert_eq!(space.models[0].turn.as_ref().unwrap().total, 30);
+    let task = &live.tasks[0];
+    assert_eq!(task.state, State::Running);
+    assert_eq!((task.since, task.models.len()), (after(t, 60), 1));
+    assert_eq!(task.models[0].model.as_deref(), Some("gpt-y"));
+    assert_eq!(task.models[0].turn.as_ref().unwrap().total, 30);
     assert_eq!(live.today.total, 130);
 }
 
@@ -136,43 +169,301 @@ fn each_call_counts_once_and_inherited_history_does_not() {
     let live = summarize([&s], after(t, 10));
     assert_eq!((live.today.total, live.calls.len()), (200, 2));
     assert_eq!(live.calls[0].usage.input_tokens, 80, "newest first");
-    let model = &live.workspaces[0].models[0];
+    let model = &live.tasks[0].models[0];
     assert_eq!(model.turn.as_ref().unwrap().total, 200);
     assert_eq!(chart_total(&live), 200);
 }
 
 #[test]
-fn models_in_one_workspace_stay_apart_and_sessions_of_one_model_join() {
+fn two_sessions_of_one_project_stay_apart() {
     let t = at(15, 10, 0);
-    let (mut a, mut b, mut reviewer) = (open("a"), open("b"), open("r"));
-    start(&mut a, after(t, 20), "t1", "gpt-x", "high");
+    let opened = |id: &str, time: DateTime<Local>| {
+        // The header can be written long after the session was opened.
+        header(json!({"id": id, "cwd": DESK, "timestamp": time.to_rfc3339()}))
+    };
+    let (mut a, mut b) = (opened("a", at(14, 9, 0)), opened("b", t));
+    start(&mut a, t, "t1", "gpt-x", "high");
     call(&mut a, after(t, 25), 300, 300);
-    start(&mut b, t, "t2", "gpt-x", "high");
+    start(&mut b, after(t, 20), "t2", "gpt-x", "high");
     call(&mut b, after(t, 30), 50, 50);
-    start(
-        &mut reviewer,
-        after(t, 31),
-        "t3",
-        "codex-auto-review",
-        "low",
+    let look = |a: &Session, b: &Session, now| -> Vec<_> {
+        let live = summarize([a, b], now);
+        let row = |t: &agentdesk_ledger::live::Task| {
+            let turn = t.models[0].turn.as_ref().unwrap().total;
+            (t.id.clone().unwrap(), t.opened, t.state, t.since, turn)
+        };
+        live.tasks.iter().map(row).collect()
+    };
+    let first = ("a".into(), Some(at(14, 9, 0)));
+    let second = ("b".into(), Some(t));
+    assert_eq!(
+        look(&a, &b, after(t, 40)),
+        [
+            (first.0, first.1, State::Running, t, 300),
+            (second.0, second.1, State::Running, after(t, 20), 50),
+        ],
+        "the longest running one keeps the first place"
     );
-    let live = summarize([&a, &b, &reviewer], after(t, 40));
-    assert_eq!(live.workspaces.len(), 1);
-    let space = &live.workspaces[0];
-    assert_eq!(space.since, t, "the longest running turn");
-    let names: Vec<_> = space.models.iter().map(|m| m.model.as_deref()).collect();
-    assert_eq!(names, [Some("gpt-x"), Some("codex-auto-review")]);
-    let main = &space.models[0];
-    assert_eq!((main.sessions, main.since), (2, t));
-    assert_eq!(main.turn.as_ref().unwrap().total, 350);
-    assert_eq!(main.last.unwrap().input_tokens, 50);
-
-    // A finished session no longer adds to the running one.
     end(&mut a, after(t, 50), "task_complete", "t1");
-    let live = summarize([&a, &b, &reviewer], after(t, 60));
-    let main = &live.workspaces[0].models[0];
-    assert_eq!((main.state, main.sessions), (State::Running, 1));
-    assert_eq!(main.turn.as_ref().unwrap().total, 50);
+    let rows = look(&a, &b, after(t, 60));
+    assert_eq!(rows[0].2, State::Running);
+    assert_eq!((rows[0].0.as_str(), rows[0].4), ("b", 50));
+    assert_eq!((rows[1].0.as_str(), rows[1].2), ("a", State::Finished));
+}
+
+#[test]
+fn helpers_belong_to_the_session_they_work_for() {
+    let t = at(15, 10, 0);
+    let (mut main, mut agent) = (open("a"), helper("b", "a"));
+    let mut reviewer = helper("r", "b");
+    start(&mut main, t, "t1", "gpt-x", "high");
+    call(&mut main, after(t, 5), 300, 300);
+    start(&mut agent, after(t, 10), "t2", "gpt-x", "high");
+    call(&mut agent, after(t, 12), 40, 40);
+    start(&mut reviewer, after(t, 20), "t3", "codex-review", "low");
+    let live = summarize([&main, &agent, &reviewer], after(t, 30));
+    assert_eq!(live.tasks.len(), 1);
+    let task = &live.tasks[0];
+    assert_eq!((task.id.as_deref(), task.since), (Some("a"), t));
+    let rows: Vec<_> = task
+        .models
+        .iter()
+        .map(|m| (m.model.as_deref().unwrap(), m.turn.as_ref().unwrap().total))
+        .collect();
+    assert_eq!(rows, [("gpt-x", 300), ("gpt-x", 40), ("codex-review", 0)]);
+
+    // Two reviews by one model add up.
+    let mut second = helper("r2", "a");
+    start(&mut second, after(t, 21), "t4", "codex-review", "low");
+    let live = summarize([&main, &agent, &reviewer, &second], after(t, 30));
+    assert_eq!(live.tasks[0].models.len(), 3);
+    assert_eq!(live.tasks[0].models[2].sessions, 2);
+
+    // The user answers a helper in the session it works for.
+    tool(&mut agent, after(t, 40), "c1", "request_user_input", "{}");
+    let live = summarize([&main, &agent, &reviewer], after(t, 45));
+    let task = &live.tasks[0];
+    assert_eq!((task.state, task.since), (State::Asking, after(t, 40)));
+    assert_eq!(task.models[0].state, State::Running);
+    // What else a helper does says nothing about the session itself.
+    output(&mut agent, after(t, 50), "c1", "{}");
+    end(&mut main, after(t, 60), "task_complete", "t1");
+    let live = summarize([&main, &agent, &reviewer], after(t, 70));
+    let task = &live.tasks[0];
+    assert_eq!((task.state, task.since), (State::Finished, after(t, 60)));
+}
+
+#[test]
+fn a_helper_without_its_session_stands_alone() {
+    let t = at(15, 10, 0);
+    // A log can be gone, and a damaged one can name itself.
+    let logs = [helper("x", "gone"), helper("y", "z"), helper("z", "y")];
+    let logs = logs.map(|mut s| {
+        start(&mut s, t, "t1", "gpt-x", "low");
+        s
+    });
+    let live = summarize(&logs, after(t, 5));
+    assert_eq!(live.tasks.len(), 3);
+    assert!(live.tasks.iter().all(|t| t.id.is_none()));
+    assert_eq!(live.tasks[0].state, State::Running);
+}
+
+#[test]
+fn an_open_question_waits_for_the_user() {
+    let t = at(15, 10, 0);
+    let asked = || {
+        let mut s = open("a");
+        start(&mut s, t, "t1", "gpt-x", "high");
+        let text = r#"{"questions":[{"title":"secret-5967"}]}"#;
+        tool(&mut s, after(t, 10), "c1", "request_user_input_async", text);
+        output(&mut s, after(t, 11), "c1", r#"{"accepted":true}"#);
+        s
+    };
+    let waits = Some((State::Asking, after(t, 10)));
+    let mut s = asked();
+    assert_eq!(doing(&s, after(t, 12)), waits);
+    // Codex goes on working meanwhile, and can ask something else.
+    call(&mut s, after(t, 20), 100, 100);
+    let said = json!({"type": "item_completed", "item": {"type": "AgentMessage"}});
+    s.apply(&event(after(t, 21), said));
+    tool(&mut s, after(t, 30), "c2", "request_user_input_async", "{}");
+    assert_eq!(doing(&s, after(t, 40)), waits, "the longest wait counts");
+    // It outlives the silence that would otherwise look like a crash.
+    assert_eq!(doing(&s, after(t, 100 * 60)), waits);
+    assert_eq!(doing(&s, after(t, 121 * 60)), None);
+
+    // It stays open when the turn ends without an answer.
+    let mut s = asked();
+    assert!(end(&mut s, after(t, 60), "task_complete", "t1"));
+    assert_eq!(doing(&s, after(t, 70)), waits);
+    assert_eq!(doing(&s, after(t, 32 * 60)), None);
+
+    let answers: [fn(&mut Session); 4] = [
+        |s| output(s, at(15, 10, 1), "c1", r#"{"accepted":false}"#),
+        |s| {
+            let text = json!({"type": "user_message", "message": "secret-5967"});
+            s.apply(&event(at(15, 10, 1), text));
+        },
+        |s| {
+            let item = json!({"type": "item_completed", "item": {"type": "UserMessage"}});
+            s.apply(&event(at(15, 10, 1), item));
+        },
+        |s| start(s, at(15, 10, 1), "t2", "gpt-x", "high"),
+    ];
+    for answer in answers {
+        let mut s = asked();
+        answer(&mut s);
+        assert_eq!(doing(&s, after(t, 70)).unwrap().0, State::Running);
+    }
+    // Whoever stops a turn is there and needs no word about its question.
+    let mut s = asked();
+    end(&mut s, after(t, 60), "turn_aborted", "t1");
+    assert_eq!(doing(&s, after(t, 70)).unwrap().0, State::Interrupted);
+}
+
+/// Name who approves what, as every turn does.
+fn approvals(s: &mut Session, time: DateTime<Local>, policy: Value, reviewer: Value) {
+    s.apply(&row(
+        time,
+        "turn_context",
+        json!({"model": "gpt-x", "cwd": DESK, "approval_policy": policy,
+            "approvals_reviewer": reviewer}),
+    ));
+}
+
+#[test]
+fn a_call_without_result_may_wait_for_approval() {
+    let t = at(15, 10, 0);
+    let asked = after(t, 10);
+    let started = || {
+        let mut s = open("a");
+        start(&mut s, t, "t1", "gpt-x", "high");
+        approvals(&mut s, t, json!("on-request"), json!("user"));
+        s
+    };
+    for (name, text) in [
+        (
+            "shell",
+            r#"{"command":["x"],"sandbox_permissions":"require_escalated"}"#,
+        ),
+        (
+            "exec",
+            r#"await tools.exec_command({sandbox_permissions: "require_escalated"})"#,
+        ),
+        ("exec", "await tools.apply_patch(patch)"),
+        ("apply_patch", "*** Begin Patch\n*** End Patch"),
+        ("request_permissions", "{}"),
+    ] {
+        let mut s = started();
+        tool(&mut s, asked, "c1", name, text);
+        let running = Some((State::Running, t));
+        assert_eq!(doing(&s, after(asked, 19)), running, "{name} {text}");
+        let waits = Some((State::Approval, asked));
+        assert_eq!(doing(&s, after(asked, 20)), waits, "{name} {text}");
+        assert_eq!(doing(&s, after(asked, 100 * 60)), waits);
+        // One that ran in parallel answers nothing.
+        output(&mut s, after(asked, 30), "c0", "done");
+        assert_eq!(doing(&s, after(asked, 31)), waits);
+        output(&mut s, after(asked, 32), "c1", "done");
+        assert_eq!(doing(&s, after(asked, 33)), running);
+    }
+    let mut s = started();
+    tool(&mut s, asked, "c1", "exec", "await tools.exec_command({})");
+    assert_eq!(doing(&s, after(asked, 60)), Some((State::Running, t)));
+    // The end of a turn takes its open calls along.
+    let mut s = started();
+    tool(&mut s, asked, "c1", "apply_patch", "*** Begin Patch");
+    end(&mut s, after(asked, 5), "turn_aborted", "t1");
+    start(&mut s, after(asked, 6), "t2", "gpt-x", "high");
+    assert_eq!(doing(&s, after(asked, 60)).unwrap().0, State::Running);
+}
+
+#[test]
+fn nobody_waits_for_approval_when_a_reviewer_or_no_one_decides() {
+    let t = at(15, 10, 0);
+    for (policy, reviewer, waits) in [
+        (json!("on-request"), json!(null), true),
+        (json!({"granular": {"rules": true}}), json!("user"), true),
+        (json!("on-request"), json!("auto_review"), false),
+        (json!("never"), json!("user"), false),
+        (json!(null), json!(null), false),
+    ] {
+        let mut s = open("a");
+        start(&mut s, t, "t1", "gpt-x", "high");
+        approvals(&mut s, t, policy.clone(), reviewer.clone());
+        tool(&mut s, t, "c1", "apply_patch", "*** Begin Patch");
+        let state = doing(&s, after(t, 60)).unwrap().0;
+        assert_eq!(state == State::Approval, waits, "{policy} {reviewer}");
+    }
+}
+
+#[test]
+fn a_failed_turn_says_why() {
+    let t = at(15, 10, 0);
+    let failed = |error: Value| {
+        let mut s = open("a");
+        start(&mut s, t, "t1", "gpt-x", "high");
+        s.apply(&event(
+            after(t, 60),
+            json!({"type": "task_complete", "turn_id": "t1", "error": error}),
+        ));
+        let task = &summarize([&s], after(t, 70)).tasks[0];
+        assert_eq!((task.since, task.started), (after(t, 60), Some(t)));
+        (task.state, task.failure)
+    };
+    let code = |info: Value| failed(json!({"codex_error_info": info, "message": "secret-5967"}));
+    for (info, failure) in [
+        (json!("usage_limit_exceeded"), Failure::Quota),
+        (json!("project_spend_limit_exceeded"), Failure::Quota),
+        (json!("context_window_exceeded"), Failure::Context),
+        (
+            json!({"http_connection_failed": {"http_status_code": 502}}),
+            Failure::Network,
+        ),
+        (
+            json!({"response_stream_disconnected": {"http_status_code": null}}),
+            Failure::Network,
+        ),
+        (json!("unauthorized"), Failure::Login),
+        (json!("rate_limit_exceeded"), Failure::Busy),
+        (json!("server_overloaded"), Failure::Busy),
+        (json!("something_new"), Failure::Other),
+        (json!(null), Failure::Other),
+    ] {
+        assert_eq!(code(info.clone()), (State::Failed, Some(failure)), "{info}");
+    }
+    assert_eq!(failed(Value::Null), (State::Finished, None));
+
+    // Codex itself can stop a turn too.
+    let mut s = open("a");
+    start(&mut s, t, "t1", "gpt-x", "high");
+    let stopped = json!({"type": "turn_aborted", "turn_id": "t1", "reason": "budget_limited"});
+    s.apply(&event(after(t, 5), stopped));
+    let task = &summarize([&s], after(t, 6)).tasks[0];
+    assert_eq!(
+        (task.state, task.failure),
+        (State::Failed, Some(Failure::Quota))
+    );
+}
+
+#[test]
+fn clients_are_told_apart_by_originator() {
+    let t = at(15, 10, 0);
+    for (originator, source, client) in [
+        (json!("Codex Desktop"), json!("vscode"), Client::Desktop),
+        (json!("codex_cli_rs"), json!("cli"), Client::Cli),
+        (json!("codex-tui"), json!("cli"), Client::Cli),
+        (json!("codex_exec"), json!("exec"), Client::Cli),
+        (json!("my_wrapper"), json!("cli"), Client::Cli),
+        (json!("codex_vscode"), json!("vscode"), Client::Editor),
+        (json!("my_app"), json!("vscode"), Client::Unknown),
+        (json!(null), json!({"subagent": "other"}), Client::Unknown),
+    ] {
+        let mut s = header(json!({"id": "a", "originator": originator, "source": source}));
+        start(&mut s, t, "t1", "gpt-x", "high");
+        let task = &summarize([&s], after(t, 5)).tasks[0];
+        assert_eq!(task.client, client, "{originator}");
+    }
 }
 
 #[test]
@@ -181,17 +472,14 @@ fn silence_marks_a_turn_as_stalled_then_drops_it() {
     let mut s = open("a");
     start(&mut s, t, "t1", "gpt-x", "high");
     call(&mut s, after(t, 60), 400, 400);
-    let state = |minutes: i64| {
-        let live = summarize([&s], after(t, 60 + minutes * 60));
-        live.workspaces.first().map(|w| (w.state, w.since))
-    };
+    let state = |minutes: i64| doing(&s, after(t, 60 + minutes * 60));
     assert_eq!(state(14), Some((State::Running, t)));
     assert_eq!(state(16), Some((State::Stalled, after(t, 60))));
     assert_eq!(state(121), None);
 }
 
 #[test]
-fn finished_workspaces_fade_and_running_ones_come_first() {
+fn finished_sessions_fade_and_running_ones_come_first() {
     let t = at(15, 10, 0);
     let (mut done, mut busy) = (open("a"), open("b"));
     start(&mut done, t, "t1", "gpt-x", "high");
@@ -204,10 +492,10 @@ fn finished_workspaces_fade_and_running_ones_come_first() {
     ));
     let states = |now| -> Vec<_> {
         let live = summarize([&done, &busy], now);
-        live.workspaces.iter().map(|w| w.state).collect()
+        live.tasks.iter().map(|t| t.state).collect()
     };
-    assert_eq!(states(after(t, 20)), [State::Running, State::Idle]);
-    assert_eq!(states(after(t, 29 * 60)), [State::Stalled, State::Idle]);
+    assert_eq!(states(after(t, 20)), [State::Running, State::Finished]);
+    assert_eq!(states(after(t, 29 * 60)), [State::Stalled, State::Finished]);
     assert_eq!(states(after(t, 31 * 60)), [State::Stalled]);
 }
 
@@ -223,7 +511,8 @@ fn copies_of_a_log_count_once() {
     call(&mut b, after(t, 8), 460, 60);
     let live = summarize([&a, &b], after(t, 10));
     assert_eq!((live.today.total, live.calls.len()), (460, 2));
-    let model = &live.workspaces[0].models[0];
+    assert_eq!(live.tasks.len(), 1);
+    let model = &live.tasks[0].models[0];
     assert_eq!(model.sessions, 1);
     assert_eq!(model.turn.as_ref().unwrap().total, 460);
 }
@@ -258,7 +547,7 @@ fn opening_an_old_session_is_not_activity() {
         json!({"type": "thread_settings_applied", "thread_settings": {"model": "gpt-x"}}),
     ));
     let live = summarize([&s], after(t, 5));
-    assert!(live.workspaces.is_empty() && live.calls.is_empty());
+    assert!(live.tasks.is_empty() && live.calls.is_empty());
 }
 
 #[test]
@@ -275,7 +564,7 @@ fn logs_without_turn_records_still_show_their_calls() {
     }
     let live = summarize([&s], after(t, 5));
     assert_eq!(live.today.total, 30);
-    let model = &live.workspaces[0].models[0];
+    let model = &live.tasks[0].models[0];
     assert_eq!((model.state, model.context), (State::Idle, None));
     assert!(model.turn.is_none());
 }
@@ -305,7 +594,7 @@ fn damaged_rows_and_odd_values_are_ignored() {
     }
     let live = summarize([&s], after(t, 1));
     assert_eq!((live.today.total, live.calls.len()), (0, 0));
-    assert_eq!(live.workspaces[0].state, State::Running);
+    assert_eq!(live.tasks[0].state, State::Running);
     assert_eq!(stamp(b"not json"), None);
     assert_eq!(stamp(&event(t, json!({}))), Some(t));
 }
@@ -320,9 +609,12 @@ fn summaries_hold_no_message_text() {
         "response_item",
         json!({"type": "message", "content": [{"text": "secret-5967"}]}),
     ));
+    let question = r#"{"questions":[{"title":"secret-5967"}]}"#;
+    tool(&mut s, t, "c1", "request_user_input_async", question);
     s.apply(&event(
         after(t, 1),
-        json!({"type": "task_complete", "turn_id": "t1", "last_agent_message": "secret-5967"}),
+        json!({"type": "task_complete", "turn_id": "t1", "last_agent_message": "secret-5967",
+            "error": {"message": "secret-5967", "codex_error_info": "secret-5967"}}),
     ));
     let text = serde_json::to_string(&summarize([&s], after(t, 2))).unwrap();
     assert!(text.contains("gpt-x") && !text.contains("secret-5967"));

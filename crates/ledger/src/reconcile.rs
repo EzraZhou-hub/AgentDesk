@@ -1,5 +1,5 @@
 use crate::{
-    Source, Usage,
+    Source, Tool, Usage,
     input::{Issue, Log, Observation, Start},
 };
 use std::{
@@ -28,6 +28,7 @@ pub(crate) fn reconcile(logs: &mut [Log]) -> Vec<Source> {
             }
         }
         sources.push(Source {
+            tool: Tool::Codex,
             file: log.path.clone(),
             bytes: log.bytes,
             blake3: log.digest.clone(),

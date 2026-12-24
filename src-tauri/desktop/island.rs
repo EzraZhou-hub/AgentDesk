@@ -44,7 +44,7 @@ pub const NAME: &str = "island";
 /// Size of the window in CSS pixels, as in Island.tsx. Wide enough to open the
 /// card of a strip in a corner of the screen.
 const WIDTH: f64 = 800.;
-const HEIGHT: f64 = 420.;
+const HEIGHT: f64 = 460.;
 /// Height of the closed strip, as in island.css.
 const STRIP: f64 = 30.;
 
@@ -224,9 +224,7 @@ impl Island {
                 "灵动岛设置超出范围",
             ));
         }
-        let temp = self.file.with_extension("json.tmp");
-        fs::write(&temp, serde_json::to_vec(&next)?)?;
-        fs::rename(temp, &self.file)?;
+        crate::store(&self.file, &next)?;
         *settings = next;
         Ok(())
     }
@@ -351,7 +349,7 @@ pub fn update(app: &AppHandle) {
         && island.shaped.load(Relaxed)
         && (prefs.show_idle
             || !island.idle.load(Relaxed)
-            || app.state::<crate::app::Desk>().running())
+            || app.state::<crate::app::Desk>().busy())
         && !full_screen();
     unsafe {
         if IsWindowVisible(hwnd).as_bool() != show {
@@ -612,7 +610,7 @@ mod tests {
 
     #[test]
     fn the_card_opens_upwards_from_the_lower_half() {
-        for (scale, height, strip) in [(1., 420, 30), (1.25, 525, 38), (1.5, 630, 45)] {
+        for (scale, height, strip) in [(1., 460, 30), (1.25, 575, 38), (1.5, 690, 45)] {
             let main = screen(0, 0, 2560, 1600, scale);
             let half = main.px(WIDTH) / 2;
             let high = spot(700, 90);

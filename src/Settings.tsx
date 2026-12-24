@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Modal } from './Details';
+import { moment } from './quota';
 
 export type Theme = 'system' | 'light' | 'dark';
 export type IslandSettings = {
@@ -9,6 +10,18 @@ export type IslandSettings = {
   size: 'compact' | 'normal' | 'large';
   opacity: number;
   noticeSeconds: number;
+};
+export type NotifySettings = {
+  enabled: boolean;
+  attention: boolean;
+  finished: boolean;
+  quota: boolean;
+  sound: 'off' | 'default' | 'im' | 'mail' | 'reminder' | 'sms';
+  names: boolean;
+  quiet: 'off' | 'hour' | 'morning' | 'always';
+  until: string | null;
+  /** Windows itself keeps them from showing. */
+  blocked: boolean;
 };
 
 function Toggle({ title, hint, checked, change, disabled }: {
@@ -30,6 +43,7 @@ export function Settings({ theme, setTheme, close }: {
   theme: Theme; setTheme: (theme: Theme) => void; close: () => void;
 }) {
   const [island, setIsland] = useState<IslandSettings>();
+  const [notify, setNotify] = useState<NotifySettings>();
   const [startup, setStartup] = useState<boolean>();
   const [loginError, setLoginError] = useState('');
   const [error, setError] = useState('');
@@ -63,12 +77,24 @@ export function Settings({ theme, setTheme, close }: {
       setSaving(false);
     }
   }
+  /** Without a change it only reads them. */
+  function tell(edit?: Partial<NotifySettings>) {
+    setError('');
+    invoke<NotifySettings>('notify_settings', { edit }).then(setNotify)
+      .catch((e) => setError((edit ? '未能保存通知设置。' : '') + String(e)));
+  }
   useEffect(() => {
     const read = () => invoke<IslandSettings>('island_settings').then(setIsland).catch((e) => setError(String(e)));
+    const listen = () => tell();
     void read();
     void login();
+    tell();
     window.addEventListener('island-changed', read);
-    return () => window.removeEventListener('island-changed', read);
+    window.addEventListener('notify-changed', listen);
+    return () => {
+      window.removeEventListener('island-changed', read);
+      window.removeEventListener('notify-changed', listen);
+    };
   }, []);
   return (
     <Modal title="设置" close={close}>
@@ -87,7 +113,60 @@ export function Settings({ theme, setTheme, close }: {
               <option value="dark">深色</option>
             </select>
           </label>
+          {notify && (
+            <Toggle title="显示会话名称" hint="Codex 和 Claude Code 根据对话内容起的名称，显示在主窗口、灵动岛和通知里。"
+              checked={notify.names} change={(names) => tell({ names })} />
+          )}
         </fieldset>
+        <h3>通知</h3>
+        {notify && (
+          <fieldset>
+            <Toggle title="Windows 通知" checked={notify.enabled} change={(enabled) => tell({ enabled })}
+              hint={notify.blocked ? '已在 Windows 的「设置 > 系统 > 通知」中关闭，需要在那里打开。' : undefined} />
+            {notify.enabled && (
+              <>
+                <Toggle title="需要处理" hint="等你批准或回答、本轮失败、很久没有新记录。"
+                  checked={notify.attention} change={(attention) => tell({ attention })} />
+                <Toggle title="一轮结束" hint="仅提醒持续至少 1 分钟的轮次。"
+                  checked={notify.finished} change={(finished) => tell({ finished })} />
+                <Toggle title="额度偏低" hint="Codex 的额度剩余 20% 和 5% 时各提醒一次。"
+                  checked={notify.quota} change={(quota) => tell({ quota })} />
+                <label>提示音
+                  <select value={notify.sound}
+                    onChange={(e) => tell({ sound: e.target.value as NotifySettings['sound'] })}>
+                    <option value="off">静音</option>
+                    <option value="default">默认</option>
+                    <option value="im">即时消息</option>
+                    <option value="mail">邮件</option>
+                    <option value="reminder">日程</option>
+                    <option value="sms">短信</option>
+                  </select>
+                </label>
+                <label>
+                  <span>免打扰
+                    <small>
+                      {notify.until
+                        ? moment(notify.until, new Date().toISOString()) + ' 自动关闭'
+                        : '期间不弹通知，灵动岛照常显示。'}
+                    </small>
+                  </span>
+                  <select value={notify.quiet}
+                    onChange={(e) => tell({ quiet: e.target.value as NotifySettings['quiet'] })}>
+                    <option value="off">关闭</option>
+                    <option value="hour">1 小时</option>
+                    <option value="morning">到明天 8 点</option>
+                    <option value="always">一直开启</option>
+                  </select>
+                </label>
+                <div className="between">
+                  <button className="link" onClick={() => invoke('notify_test').catch((e) => setError(String(e)))}>
+                    发送测试通知
+                  </button>
+                </div>
+              </>
+            )}
+          </fieldset>
+        )}
         <h3>灵动岛</h3>
         {island && (
           <fieldset disabled={saving}>
@@ -108,7 +187,7 @@ export function Settings({ theme, setTheme, close }: {
               </select>
             </label>
             <label>
-              <span>本轮结束提示<small>仅提示持续至少 1 分钟的轮次。</small></span>
+              <span>提示停留时间<small>一轮结束或可能中断时，在收起的一行里提示。</small></span>
               <select value={island.noticeSeconds} onChange={(e) => save({ noticeSeconds: Number(e.target.value) })}>
                 {[0, 3, 5, 10, 15].map((n) => <option key={n} value={n}>{n ? n + ' 秒' : '关闭'}</option>)}
               </select>

@@ -1,4 +1,4 @@
-use agentdesk_ledger::{Filter, Report, Status, Totals};
+use agentdesk_ledger::{Filter, Report, Status, Tool, Totals};
 use std::{
     fmt::Display,
     io::{self, Write},
@@ -33,6 +33,9 @@ fn totals(t: &Totals) -> String {
 fn reason(rule: &str) -> &str {
     match rule {
         "cumulative_delta" => "累计差值",
+        "answer_usage" => "每次回答的用量",
+        "partial_answer" => "回答没有写完，输出只记到开头",
+        "copied_history" => "另一份日志已计入",
         "missing_baseline" => "缺少基线",
         "unknown_inheritance" => "分叉继承量未确认",
         "overlapping_session" => "同会话记录分歧",
@@ -166,11 +169,15 @@ pub fn write_report(out: &mut impl Write, report: &Report) -> io::Result<()> {
             }
         }
         if let Some(d) = e.delta {
-            write!(
-                out,
-                "  输入差 {}  输出差 {}",
-                d.input_tokens, d.output_tokens
-            )?;
+            let (input, output) = (d.input_tokens, d.output_tokens);
+            match e.tool {
+                Tool::Codex => write!(out, "  输入差 {input}  输出差 {output}")?,
+                Tool::Claude => write!(
+                    out,
+                    "  输入 {input}  输出 {output}  缓存写入 {}",
+                    number(e.written)
+                )?,
+            }
         }
         writeln!(out)?;
     }
@@ -189,11 +196,15 @@ pub fn write_report(out: &mut impl Write, report: &Report) -> io::Result<()> {
                 safe(&original.to_string_lossy())
             )?;
         } else if let (Some(other), Some(line)) = (&s.shared_with, s.shared_through_line) {
-            writeln!(
-                out,
-                "共享前缀  {path}  至第 {line} 行与 {} 一致",
-                safe(&other.to_string_lossy())
-            )?;
+            let other = safe(&other.to_string_lossy());
+            match s.tool {
+                Tool::Codex => {
+                    writeln!(out, "共享前缀  {path}  至第 {line} 行与 {other} 一致")?;
+                }
+                Tool::Claude => {
+                    writeln!(out, "复制的历史  {path}  至第 {line} 行，已计入 {other}")?;
+                }
+            }
         }
     }
     writeln!(out, "仅统计可确认的日志用量，不代表订阅额度或账单。")

@@ -1,19 +1,21 @@
-//! Follows Codex logs while they grow. Reads new rows only, stores nothing.
-use crate::open_source;
+//! Follows logs while they grow. Reads new rows only, stores nothing.
+use crate::{open_source, registry::Registry};
 use agentdesk_ledger::{
-    discover,
+    Tool, discover,
     live::{Live, Session, current, stamp, summarize},
     quota::{Quota, Shown},
 };
 use chrono::{DateTime, Local};
 use serde::Serialize;
+use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs::File,
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     mem,
     path::{Path, PathBuf},
     slice,
+    time::SystemTime,
 };
 
 type Time = DateTime<Local>;
@@ -25,14 +27,18 @@ const HEAD: u64 = 4 * 1024 * 1024;
 /// Idle logs looked at per poll. Folder listings do not show that an open file
 /// has grown, so each look has to open the log.
 const BATCH: usize = 256;
+/// More than enough for the names of all sessions.
+const INDEX: u64 = 16 * 1024 * 1024;
 
 #[derive(Serialize)]
 pub struct View {
+    /// The tools that are watched.
+    pub tools: Vec<Tool>,
     /// Turns that ended while watching. A change means the ledger is behind.
     pub finished: u64,
     /// Logs that could not be read at the last look.
     pub unreadable: usize,
-    /// Subscription quota, if any official log has recorded it.
+    /// Subscription quota of Codex, if any official log has recorded it.
     pub quota: Option<Shown>,
     #[serde(flatten)]
     pub live: Live,
@@ -50,7 +56,41 @@ struct Tail {
     failed: bool,
 }
 
+/// What Codex calls each session. It makes these up from the conversation.
+#[derive(Default)]
+struct Names {
+    /// Length and time of the file when it was read.
+    version: Option<(u64, SystemTime)>,
+    names: HashMap<String, String>,
+}
+
+impl Names {
+    /// The file is optional and only there to help, so nothing here is an error.
+    fn refresh(&mut self, file: &Path) -> io::Result<()> {
+        let file = File::open(file)?;
+        let info = file.metadata()?;
+        let version = Some((info.len(), info.modified()?));
+        if version == self.version {
+            return Ok(());
+        }
+        let mut rows = Vec::new();
+        file.take(INDEX).read_to_end(&mut rows)?;
+        for row in rows.split(|b| *b == b'\n') {
+            let Ok(row) = serde_json::from_slice::<Value>(row) else {
+                continue;
+            };
+            // Later rows rename a session.
+            if let (Some(id), Some(name)) = (row["id"].as_str(), row["thread_name"].as_str()) {
+                self.names.insert(id.into(), name.trim().into());
+            }
+        }
+        self.version = version;
+        Ok(())
+    }
+}
+
 pub struct Monitor {
+    tool: Tool,
     root: PathBuf,
     logs: BTreeMap<PathBuf, Tail>,
     round: usize,
@@ -58,18 +98,40 @@ pub struct Monitor {
     started: bool,
     /// Outlives the sessions it came from.
     quota: Quota,
+    /// Codex keeps names in a file of their own, Claude Code in its logs.
+    names: Option<Names>,
+    registry: Registry,
 }
 
 impl Monitor {
-    pub fn open(root: &Path) -> io::Result<Self> {
+    pub fn open(root: &Path, tool: Tool) -> io::Result<Self> {
         Ok(Self {
+            tool,
             root: root.canonicalize()?,
             logs: BTreeMap::new(),
             round: 0,
             finished: 0,
             started: false,
             quota: Quota::default(),
+            names: None,
+            registry: Registry::default(),
         })
+    }
+
+    pub fn tool(&self) -> Tool {
+        self.tool
+    }
+
+    /// Look up what the tool calls each session. Off until asked for.
+    pub fn show_names(&mut self, on: bool) {
+        if on != self.names.is_some() {
+            self.names = on.then(Names::default);
+            if self.tool == Tool::Claude {
+                // They are in the rows that were read already.
+                self.logs.clear();
+                self.started = false;
+            }
+        }
     }
 
     /// Take in everything written since the last poll. A folder that cannot be
@@ -77,6 +139,11 @@ impl Monitor {
     pub fn poll(&mut self, now: Time) -> io::Result<()> {
         let roots = slice::from_ref(&self.root);
         let paths = discover(roots, || Ok(()))?;
+        // Before the logs, which then know at least as much.
+        let programs = match self.tool {
+            Tool::Codex => HashMap::new(),
+            Tool::Claude => self.registry.look(&self.root),
+        };
         let mut known = mem::take(&mut self.logs);
         // Codex only compresses sessions that have been idle for days.
         self.logs = paths
@@ -102,7 +169,11 @@ impl Monitor {
                     continue;
                 }
             }
-            match tail.follow(path, roots, now, &mut self.quota) {
+            let new = |created| match self.tool {
+                Tool::Codex => Session::codex(path),
+                Tool::Claude => Session::claude(path, created, self.names.is_some()),
+            };
+            match tail.follow(path, roots, now, new, &mut self.quota) {
                 Ok(ended) if self.started => self.finished += ended,
                 // A log can be gone by now. The next poll no longer lists it.
                 Err(e) if e.kind() != io::ErrorKind::NotFound => {
@@ -112,20 +183,49 @@ impl Monitor {
                 _ => {}
             }
             tail.failed = false;
+            if self.tool == Tool::Claude
+                && let Some(session) = &mut tail.session
+            {
+                let program = session.opened_as().and_then(|id| programs.get(id));
+                session.note(program.copied().unwrap_or_default());
+            }
             tail.forget(now);
         }
         self.started = true;
+        if let Some(names) = &mut self.names
+            && self.tool == Tool::Codex
+        {
+            let _ = names.refresh(&self.root.with_file_name("session_index.jsonl"));
+        }
         Ok(())
     }
 
     pub fn view(&self, now: Time) -> View {
-        let sessions = self.logs.values().filter_map(|t| t.session.as_ref());
-        View {
-            finished: self.finished,
-            unreadable: self.logs.values().filter(|t| t.failed).count(),
-            quota: self.quota.view(now),
-            live: summarize(sessions, now),
+        view(&[self], now)
+    }
+
+    /// What Codex calls a session.
+    fn name(&self, id: &str) -> Option<&String> {
+        let names = &self.names.as_ref()?.names;
+        names.get(id).filter(|name| !name.is_empty())
+    }
+}
+
+/// One picture of everything that is watched.
+pub fn view(monitors: &[&Monitor], now: Time) -> View {
+    let logs = || monitors.iter().flat_map(|m| m.logs.values());
+    let mut live = summarize(logs().filter_map(|t| t.session.as_ref()), now);
+    for monitor in monitors.iter().filter(|m| m.tool == Tool::Codex) {
+        for task in live.tasks.iter_mut().filter(|t| t.tool == monitor.tool) {
+            task.name = task.id.as_ref().and_then(|id| monitor.name(id)).cloned();
         }
+    }
+    View {
+        tools: monitors.iter().map(|m| m.tool).collect(),
+        finished: monitors.iter().map(|m| m.finished).sum(),
+        unreadable: logs().filter(|t| t.failed).count(),
+        quota: monitors.iter().find_map(|m| m.quota.view(now)),
+        live,
     }
 }
 
@@ -140,6 +240,7 @@ impl Tail {
         path: &Path,
         roots: &[PathBuf],
         now: Time,
+        new: impl Fn(Option<Time>) -> Session,
         quota: &mut Quota,
     ) -> io::Result<u64> {
         // Most logs are idle, and their length settles it.
@@ -167,7 +268,8 @@ impl Tail {
         }
         // Rows that were there before are history, even when read only now.
         let news = self.len;
-        let session = self.session.get_or_insert_default();
+        let created = || file.metadata()?.created().map(Time::from);
+        let session = self.session.get_or_insert_with(|| new(created().ok()));
         let mut reader = BufReader::with_capacity(TAIL as usize, file);
         reader.seek(SeekFrom::Start(self.offset))?;
         let mut row = Vec::new();

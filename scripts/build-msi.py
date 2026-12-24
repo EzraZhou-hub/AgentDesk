@@ -127,8 +127,13 @@ def build(tmp, package):
               "s72 S38 s72 i2 S255 S72", "Component", [
                   ("App", "{DE5F9E5E-A101-4F26-A449-86CB7F463FC8}", "INSTALLDIR", 260, "", "Installed"),
               ])
+        # The app writes the same key to name itself as the sender of its notifications.
+        # "*" removes all of it with the app.
+        sender = "Software\\Classes\\AppUserModelId\\" + CONFIG["identifier"]
         table("Registry", "Registry Root Key Name Value Component_", "s72 i2 l255 L255 L0 s72", "Registry", [
-            ("Installed", 1, r"Software\AgentDesk", "InstalledVersion", VERSION, "App")
+            ("Installed", 1, r"Software\AgentDesk", "InstalledVersion", VERSION, "App"),
+            ("Sender", 1, sender, "*", "", "App"),
+            ("SenderName", 1, sender, "DisplayName", "AgentDesk", "App"),
         ])
         table("Feature", "Feature Feature_Parent Title Description Display Level Directory_ Attributes",
               "s38 S38 L64 L255 I2 i2 S72 i2", "Feature", [("Main", "", "AgentDesk", "", 1, 1, "INSTALLDIR", 0)])

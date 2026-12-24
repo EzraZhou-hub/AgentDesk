@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 type Time = DateTime<Local>;
 
 /// Reset times of one window wander by up to a minute from row to row.
-const SAME_WINDOW: i64 = 120;
+pub(crate) const SAME_WINDOW: i64 = 120;
 /// Parallel sessions can write older values. Within this, the highest wins.
 const AGREE: TimeDelta = TimeDelta::minutes(10);
 /// The official CLI calls a reading this old stale.
@@ -67,7 +67,7 @@ pub struct Quota {
     windows: BTreeMap<u64, Window>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Left {
     pub minutes: u64,
     /// Percent left. Unknown once the window has reset.

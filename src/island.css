@@ -47,10 +47,15 @@ b { font-weight: 600; }
 #island[data-size="large"] #strip { --gap: 12px; font-size: 15px; padding-inline: 20px; }
 #strip .name { max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
 #strip .fd-icon { color: #2cb570; stroke-width: 2.4; }
-.dim, [data-state='idle'] { color: #adb2c0; }
+.dim, :is([data-state='interrupted'], [data-state='finished'], [data-state='idle']) { color: #adb2c0; }
 .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: #606675; }
 .dot[data-state='running'] { background: #2cb570; }
 .dot[data-state='stalled'] { background: #d28e05; }
+.dot:is([data-state='approval'], [data-state='asking']) { background: #ffb340; }
+.dot[data-state='failed'] { background: #ff6b63; }
+.doing { color: #adb2c0; }
+.doing:is([data-state='approval'], [data-state='asking']) { color: #ffb340; }
+.doing[data-state='failed'] { color: #ff6b63; }
 .badge { padding: 0 7px; border-radius: 9px; background: #30333c; font-size: 12px; line-height: 18px; }
 
 #card {
@@ -60,10 +65,16 @@ b { font-weight: 600; }
   overflow-y: auto;
   scrollbar-width: none;
 }
+/* Beside the buttons. */
+.summary { padding-right: 92px; color: #adb2c0; }
+/* Each session is a way to its window. */
+section { margin: 0 -8px 2px; padding: 0 8px; border-radius: 8px; line-height: 21px; }
+section:hover { background: #1d1f26; }
 .space { display: flex; align-items: center; gap: 8px; }
-#tools + .space, #tools + section > .space { padding-right: 64px; }
-.space > * { overflow: hidden; text-overflow: ellipsis; }
-.space > b { flex: none; max-width: 180px; }
+.space > :not(.dot) { overflow: hidden; text-overflow: ellipsis; }
+.space > b { max-width: 150px; }
+.space > .dim { flex: 1; }
+.space > .doing { flex: none; }
 .row { display: grid; grid-template-columns: minmax(0, 1fr) 56px 44px 92px; gap: 10px; text-align: right; }
 .row > :first-child { padding-left: 16px; overflow: hidden; text-align: left; text-overflow: ellipsis; }
 .head { color: #8b90a0; font-size: 12px; line-height: 18px; }

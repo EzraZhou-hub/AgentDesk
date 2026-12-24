@@ -1,5 +1,5 @@
-use agentdesk_ledger::{Ledger, Query};
-use agentdesk_scanner::{Cancel, Mode, Outcome, Progress, Request, clear_cache};
+use agentdesk_ledger::{Ledger, Query, Tool};
+use agentdesk_scanner::{Cancel, Mode, Outcome, Progress, Request, clear_cache, recognize};
 use rusqlite::Connection;
 use std::{
     fs,
@@ -75,6 +75,7 @@ impl Case {
     }
     fn request(&self, mode: Mode) -> Request {
         Request {
+            tool: Tool::Codex,
             roots: vec![self.root.clone()],
             data_dir: self.data.clone(),
             synthetic: true,
@@ -321,6 +322,7 @@ fn process_interruption_before_commit_preserves_the_prior_ledger() {
     // Exit without running Rust destructors to exercise SQLite crash recovery.
     if let Some(data) = std::env::var_os("AGENTDESK_TEST_INTERRUPTION_DATA") {
         let request = Request {
+            tool: Tool::Codex,
             data_dir: data.into(),
             roots: vec![
                 std::env::var_os("AGENTDESK_TEST_INTERRUPTION_ROOT")
@@ -633,4 +635,101 @@ fn a_log_compressed_or_restored_during_the_scan_is_still_counted() {
     fs::write(c.file(), &log).unwrap();
     scan(&c.file(), &c.archive(), &pack(&log));
     scan(&c.archive(), &c.file(), &log);
+}
+
+const CLAUDE: &str = "claude/D--work-demo/11111111-1111-4111-8111-111111111111.jsonl";
+const FORK: &str = "claude/D--work-demo/22222222-2222-4222-8222-222222222222.jsonl";
+
+#[test]
+fn each_tool_has_its_own_cache() {
+    let c = Case::new();
+    fs::write(c.file(), fixture("append/current.jsonl")).unwrap();
+    let codex = c.verify();
+    let folder = c.root.with_file_name("projects").join("D--work-demo");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("a.jsonl"), fixture(CLAUDE)).unwrap();
+    let scan = |root: &Path, mode| {
+        let mut request = c.request(mode);
+        request.tool = Tool::Claude;
+        request.roots = vec![root.to_owned()];
+        request.run(&Cancel::default(), |_| {})
+    };
+    let first = scan(&folder, Mode::Refresh).unwrap();
+    assert_eq!((first.info.status, first.info.counts.full), ("fresh", 1));
+    let report = result(&first.ledger);
+    assert_eq!(report["confirmed"]["total"], 550);
+    assert_eq!(
+        (&report["synthetic"], &report["events"][0]["tool"]),
+        (&true.into(), &"claude".into())
+    );
+
+    // Neither scan touches what the other one keeps.
+    assert_eq!(c.verify().info.counts.unchanged, 1);
+    let again = scan(&folder, Mode::Refresh).unwrap();
+    assert_eq!(
+        (again.info.counts.unchanged, again.info.counts.removed),
+        (1, 0)
+    );
+    assert_eq!(result(&again.ledger), report);
+    assert_eq!(result(&c.scan(Mode::Cached).ledger), result(&codex.ledger));
+    assert_eq!(result(&scan(&folder, Mode::Cached).unwrap().ledger), report);
+    // The same folder is another source when its logs are read another way.
+    assert!(scan(&c.root, Mode::Cached).is_err());
+
+    // Each has rules of its own, which can change without the other.
+    let db = Connection::open(c.db()).unwrap();
+    db.execute("UPDATE scans SET rules=-1 WHERE scope LIKE '%claude%'", [])
+        .unwrap();
+    drop(db);
+    assert_eq!(scan(&folder, Mode::Refresh).unwrap().info.counts.full, 1);
+    assert_eq!(c.verify().info.counts.unchanged, 1);
+}
+
+#[test]
+fn a_claude_log_that_grew_is_read_from_where_it_ended() {
+    let c = Case::new();
+    let text = String::from_utf8(fixture(FORK)).unwrap();
+    let rows: Vec<_> = text.split_inclusive('\n').collect();
+    let path = c.root.join("22222222-2222-4222-8222-222222222222.jsonl");
+    let scan = || {
+        let mut request = c.request(Mode::Refresh);
+        request.tool = Tool::Claude;
+        let out = request.run(&Cancel::default(), |_| {}).unwrap();
+        (
+            result(&out.ledger)["confirmed"]["total"].as_u64().unwrap(),
+            out.info.counts,
+        )
+    };
+    fs::write(&path, rows[..5].concat()).unwrap();
+    fs::write(c.root.join("other.jsonl"), fixture(CLAUDE)).unwrap();
+    let (total, counts) = scan();
+    assert_eq!((total, counts.full), (550, 2));
+    fs::write(&path, &text).unwrap();
+    let (total, counts) = scan();
+    assert_eq!((total, counts.appended, counts.unchanged), (875, 1, 1));
+}
+
+#[test]
+fn folders_are_recognized_by_their_logs() {
+    let c = Case::new();
+    assert_eq!(recognize(&c.root).unwrap(), None);
+    // What nobody can read says nothing.
+    fs::write(c.file(), b"{\"type\":\"summary\"}\nbroken\n\n").unwrap();
+    assert_eq!(recognize(&c.root).unwrap(), None);
+    let write = |name: &str, bytes: &[u8]| {
+        let path = c.root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    };
+    write(
+        "p/b.jsonl",
+        &[&b"{\"type\":\"summary\"}\n"[..], &fixture(FORK)].concat(),
+    );
+    assert_eq!(recognize(&c.root).unwrap(), Some(Tool::Claude));
+    write("a/b.jsonl.zst", &pack(&fixture("minimal/a.jsonl")));
+    assert_eq!(recognize(&c.root).unwrap(), Some(Tool::Codex));
+    fs::remove_dir_all(c.root.join("a")).unwrap();
+    write("b.jsonl", &fixture("minimal/a.jsonl"));
+    assert_eq!(recognize(&c.root).unwrap(), Some(Tool::Codex));
+    assert!(recognize(&c.root.join("missing")).is_err());
 }

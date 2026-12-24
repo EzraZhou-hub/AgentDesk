@@ -128,7 +128,7 @@ pub enum ReadMode {
     Unchanged,
 }
 
-fn hash_bytes(
+pub(crate) fn hash_bytes(
     file: &mut impl Read,
     hash: &mut blake3::Hasher,
     mut remaining: u64,

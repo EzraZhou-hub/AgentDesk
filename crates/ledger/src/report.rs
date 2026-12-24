@@ -1,4 +1,4 @@
-use crate::{Event, Ledger, Source, Status, Usage, input::Issue};
+use crate::{Event, Ledger, Source, Status, Tool, Usage, input::Issue};
 use chrono::NaiveDate;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -125,6 +125,8 @@ pub struct Report {
     pub projects: Vec<Group>,
     pub models: Vec<Group>,
     pub sessions: Vec<Group>,
+    /// By the code of the tool.
+    pub tools: Vec<Group>,
     pub sources: Vec<Source>,
     pub events: Vec<Event>,
 }
@@ -143,38 +145,47 @@ fn ranked(groups: BTreeMap<&Option<String>, Group>) -> Vec<Group> {
 
 impl Ledger {
     pub fn query(&self, query: Query) -> io::Result<Report> {
-        if query
-            .start
-            .zip(query.end)
-            .is_some_and(|(start, end)| start > end)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "起始日期不能晚于结束日期",
-            ));
+        self::query([self], query)
+    }
+}
+
+/// One report on the logs of several tools. Each counts by its own rules.
+pub fn query<'a>(
+    ledgers: impl IntoIterator<Item = &'a Ledger>,
+    query: Query,
+) -> io::Result<Report> {
+    if query
+        .start
+        .zip(query.end)
+        .is_some_and(|(start, end)| start > end)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "起始日期不能晚于结束日期",
+        ));
+    }
+    let mut report = Report {
+        day: query.start.filter(|d| Some(*d) == query.end),
+        query,
+        ..Report::default()
+    };
+    let mut daily = BTreeMap::new();
+    let mut groups: [BTreeMap<&Option<String>, Group>; 3] = Default::default();
+    let mut tools: BTreeMap<Tool, Totals> = BTreeMap::new();
+    for ledger in ledgers {
+        report.roots.extend_from_slice(&ledger.roots);
+        report.synthetic |= ledger.synthetic;
+        // All of it is at least as new as the oldest part.
+        if report.scanned_at.is_empty() || ledger.scanned_at < report.scanned_at {
+            report.scanned_at.clone_from(&ledger.scanned_at);
         }
-        let mut report = Report {
-            roots: self.roots.clone(),
-            synthetic: self.synthetic,
-            scanned_at: self.scanned_at.clone(),
-            sources: self.sources.clone(),
-            duplicates: self
-                .sources
-                .iter()
-                .filter(|s| s.duplicate_of.is_some())
-                .count(),
-            damaged: self
-                .events
-                .iter()
-                .filter(|e| e.rule == Issue::DamagedArchive.code())
-                .count(),
-            day: query.start.filter(|d| Some(*d) == query.end),
-            query,
-            ..Report::default()
-        };
-        let mut daily = BTreeMap::new();
-        let mut groups: [BTreeMap<&Option<String>, Group>; 3] = Default::default();
-        for e in self.events.iter().filter(|e| report.query.matches(e)) {
+        report.sources.extend_from_slice(&ledger.sources);
+        report.damaged += ledger
+            .events
+            .iter()
+            .filter(|e| e.rule == Issue::DamagedArchive.code())
+            .count();
+        for e in ledger.events.iter().filter(|e| report.query.matches(e)) {
             report.events.push(e.clone());
             report.undated += usize::from(e.day.is_none());
             let bucket = e.day.map(|day| {
@@ -206,6 +217,7 @@ impl Ledger {
                     day.included += 1;
                     report.included += 1;
                     report.confirmed.add(diff);
+                    tools.entry(e.tool).or_default().add(diff);
                     let [projects, models, sessions] = &mut groups;
                     projects.entry(&e.project).or_default().usage.add(diff);
                     sessions.entry(&e.session).or_default().usage.add(diff);
@@ -215,8 +227,16 @@ impl Ledger {
                 }
             }
         }
-        report.daily = daily.into_values().collect();
-        [report.projects, report.models, report.sessions] = groups.map(ranked);
-        Ok(report)
     }
+    let copies = report.sources.iter().filter(|s| s.duplicate_of.is_some());
+    report.duplicates = copies.count();
+    report.daily = daily.into_values().collect();
+    [report.projects, report.models, report.sessions] = groups.map(ranked);
+    let named = |(tool, usage): (Tool, Totals)| Group {
+        name: Some(tool.code().into()),
+        usage,
+        ..Group::default()
+    };
+    report.tools = tools.into_iter().map(named).collect();
+    Ok(report)
 }

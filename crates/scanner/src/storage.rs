@@ -1,4 +1,4 @@
-use agentdesk_ledger::Log;
+use crate::Kind;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -8,7 +8,6 @@ use std::{
 };
 
 const ID: i32 = 0x41444B31; // ADK1
-pub(crate) const RULES: i64 = 4;
 
 #[cfg(windows)]
 fn info(file: &File) -> io::Result<winapi_util::file::Information> {
@@ -166,7 +165,12 @@ pub(crate) fn file_aliases(db: &Connection, scope: &str) -> Result<Vec<crate::Bi
     Ok(aliases)
 }
 
-pub(crate) fn cached(db: &Connection, scope: &str, path: &str, id: &str) -> Result<Option<Log>> {
+pub(crate) fn cached<K: Kind>(
+    db: &Connection,
+    scope: &str,
+    path: &str,
+    id: &str,
+) -> Result<Option<K>> {
     let data: Option<Vec<u8>> = db
         .query_row(
             "SELECT snapshot FROM files WHERE scope=?1 AND path=?2 AND identity=?3",
@@ -178,7 +182,13 @@ pub(crate) fn cached(db: &Connection, scope: &str, path: &str, id: &str) -> Resu
     Ok(data.and_then(|v| serde_json::from_slice(&v).ok()))
 }
 
-pub(crate) fn save(db: &Connection, scope: &str, path: &str, id: &str, log: &Log) -> Result<()> {
+pub(crate) fn save(
+    db: &Connection,
+    scope: &str,
+    path: &str,
+    id: &str,
+    log: &impl Kind,
+) -> Result<()> {
     db.execute(
         "INSERT OR REPLACE INTO files VALUES (?1,?2,?3,?4,?5,?6)",
         params![
@@ -193,10 +203,10 @@ pub(crate) fn save(db: &Connection, scope: &str, path: &str, id: &str, log: &Log
     Ok(())
 }
 
-pub(crate) fn compatible(db: &Connection, scope: &str) -> Result<bool> {
+pub(crate) fn compatible<K: Kind>(db: &Connection, scope: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM scans WHERE scope=?1 AND rules=?2)",
-        params![scope, RULES],
+        params![scope, K::RULES],
         |row| row.get(0),
     )?)
 }
