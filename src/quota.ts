@@ -50,8 +50,16 @@ export const quotaOf = ({ quotas }: LiveView, tool: Tool) =>
 // A reset card can change Claude's balance even when no calls were logged.
 export const historical = (quota: Quota) => quota.tool === 'claude' && quota.age !== 'fresh';
 
+/**
+ * When it was read, once that is worth a word. The app of Claude writes every 5 to 15 minutes at best,
+ * so a reading that is not older than that is as good as it gets.
+ */
+export const asOf = (quota: Quota, now: string) =>
+  (historical(quota) || quota.age === 'behind') && Date.parse(now) - Date.parse(quota.seen) > 20 * 60000
+    && moment(quota.seen, now, true);
+
 /** When a window starts over or did so, and then what it waits for. */
-export function outlook(w: QuotaWindow, tool: Tool, now: string) {
+function outlook(w: QuotaWindow, tool: Tool, now: string) {
   const at = resetAt(w, now);
   if (tool === 'claude' && w.minutes === 300 && w.left === 100 && !at) {
     return ['首次发送消息后开始计时'];
@@ -64,7 +72,7 @@ export function outlook(w: QuotaWindow, tool: Tool, now: string) {
   ];
 }
 
-export function until(time: string, now: string) {
+function until(time: string, now: string) {
   const minutes = Math.max(1, Math.round((Date.parse(time) - Date.parse(now)) / 60000));
   if (minutes < 60) return minutes + ' 分钟';
   const hours = Math.floor(minutes / 60);
@@ -72,9 +80,22 @@ export function until(time: string, now: string) {
   return Math.floor(hours / 24) + ' 天' + (hours % 24 ? ` ${hours % 24} 小时` : '');
 }
 
-/** The window that runs out first, among those whose value is still known. */
-export function tightest(windows: QuotaWindow[]) {
-  return windows
-    .filter((w): w is QuotaWindow & { left: number } => w.left != null)
-    .sort((a, b) => a.left - b.left)[0];
+/** All that is known about a quota, line by line, for whoever wants more than the percentages. */
+export function details(quota: Quota, now: string) {
+  const { tool, age, seen, windows } = quota;
+  const { name, refresh } = origins[tool];
+  const previous = historical(quota);
+  return [
+    ...windows.map((w) => {
+      const [reset, next] = outlook(w, tool, now);
+      const title = windowName(w.minutes) + ' ';
+      if (w.left == null) return title + reset + '，' + next;
+      // Claude itself only names what is used.
+      const left = percentLeft(w.left) + (tool === 'claude' ? `（已用 ${100 - Math.floor(w.left)}%）` : '');
+      if (previous) return title + '上次剩余 ' + left;
+      return [title + '剩余 ' + left, reset, w.resets && '还有 ' + until(w.resets, now)].filter(Boolean).join('，');
+    }),
+    `更新于 ${moment(seen, now)}，` + { fresh: '来自 ' + name, unused: '之后本机没有新的调用', behind: '之后又用过' }[age],
+    refresh && (previous ? '' : '使用重置卡后，') + refresh,
+  ].filter((line) => line != null);
 }

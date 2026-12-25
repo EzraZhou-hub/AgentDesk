@@ -8,12 +8,12 @@
 
 6. 从主窗口和托盘分别打开设置，切换主题和灵动岛大小，修改空闲显示和结束提示。退出后再打开，检查是否保留。测试拖到副屏、移回主屏及恢复默认设置。
 7. 如愿意测试开机自启，开启后重新登录 Windows，检查托盘中只有一个实例且不弹出主窗口。手动启动应恢复窗口。测试后关闭开机自启。
-8. 在 Codex 中完成一次调用，把 Codex 卡片上的剩余比例和重置时间与官方客户端显示的对照。停用 15 分钟后，卡片最下面应写「之后本机没有新的调用」，剩余比例不变。
+8. 在 Codex 中完成一次调用，把鼠标停在 Codex 卡片最下面的「额度剩余」上，把剩余比例和重置时间与官方客户端显示的对照。停用 15 分钟后再停上去，应写着「之后本机没有新的调用」，剩余比例不变。
 9. 在同一项目里同时开始两个 Codex 会话，查看两行能否分清，状态和用量是否各归各的。
 10. 在设置里发送一条测试通知。再切换到别的程序，让一轮持续 1 分钟以上，结束时应弹出一次通知。Codex 提问或等待批准时，灵动岛应变为黄点。打开免打扰后重复一次，应当不弹通知。
 11. 单击灵动岛卡片里的会话，检查是否回到对应的会话。如用命令行，分别在终端开着一个和几个标签页时单击，后者应打开详情并写明原因。
 12. 如使用 Claude Code，开始一轮对话，查看「实时监测」是否出现写着 Claude Code 的会话，提问、等待批准和结束时状态是否跟着变。在「用量概览」标题下方切换「全部」「Claude Code」「Codex」，后两项之和应等于全部，「全部」下的「每日用量」应有橙色和蓝色两条线。单击 Claude 桌面版的会话，应切换到 Claude 窗口。
-13. 如安装了 Claude 桌面版，右键点它在任务栏右下角的图标。只要离上次更新已满 5 分钟，Claude 卡片上的更新时间应在几秒内变成现在。再打开 Claude 的用量页，把剩余比例和带「约」的重置时间与它对照。再看灵动岛，收起时应写着两边的剩余额度，展开后分别列出。
+13. 如安装了 Claude 桌面版，右键点它在任务栏右下角的图标。只要离上次更新已满 5 分钟，把鼠标停在 Claude 卡片最下面的「额度剩余」上，更新时间应在几秒内变成现在。再打开 Claude 的用量页，把剩余比例和带「约」的重置时间与它对照。再看灵动岛，收起时应只写 Token，展开后两边的额度在最下面。
 
 ## English
 
@@ -25,11 +25,11 @@
 
 6. Open settings from the sidebar and tray. Check theme, strip size, idle visibility and completion duration after restarting. Move the island between screens, recenter it and restore its defaults.
 7. Optionally enable 开机自启, sign back into Windows and verify one tray instance without a main window. Launch manually to restore the window, then disable 开机自启.
-8. After a Codex call, compare the quota left and the reset times on the Codex card with the official client. Leave Codex idle for 15 minutes. The last line of the card should then say 之后本机没有新的调用, with the same numbers.
+8. After a Codex call, rest the pointer on 额度剩余 at the bottom of the Codex card and compare the quota left and the reset times with the official client. Leave Codex idle for 15 minutes and look again. It should then say 之后本机没有新的调用, with the same numbers.
 9. Start two Codex sessions in the same project. Check that you can tell the two rows apart and that each has its own state and tokens.
 10. Send a test notification from the settings. Switch to another program and let a turn run for more than a minute. One notification should appear when it ends. When Codex asks something or waits for an approval, the dot on the island should turn yellow. Repeat with 免打扰 on. No notification should appear.
 11. Click a session on the island card and check that it leads to that session. With the command line, try it with one terminal tab and with several. In the second case the details should open and say why.
 12. If you use Claude Code, start a turn. Check that 实时监测 shows a session marked Claude Code and that its state follows when it asks something, waits for an approval or ends. Switch between 全部, Claude Code and Codex below the title of 用量概览. The last two should add up to the first, and with 全部 the chart 每日用量 should have an orange and a blue line. Click a session of the Claude app and check that its window comes to the front.
-13. If you have the Claude desktop app, right-click its icon at the right end of the taskbar. If the last update was at least five minutes ago, the Claude card should be up to date within seconds. Then open the usage page of Claude and compare the quota left and the reset times marked 约 with it. The island should show what is left of both quotas on its line, and list both on its card.
+13. If you have the Claude desktop app, right-click its icon at the right end of the taskbar. If the last update was at least five minutes ago, rest the pointer on 额度剩余 at the bottom of the Claude card. The time of the update should become the current time within seconds. Then open the usage page of Claude and compare the quota left and the reset times marked 约 with it. The line of the island should only have tokens, and its card should list both quotas at the bottom.
 
 [匿名反馈 / Feedback](feedback.md)

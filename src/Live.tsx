@@ -1,11 +1,11 @@
-import { type CSSProperties, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Icon, Mark, scaleLabel } from './Charts';
 import {
-  type Counts, type LiveView, type Task, type Tool, type Totals,
+  type Counts, type LiveView, type Quota, type Task, type Tool, type Totals,
   effortLabel, leaf, num, path, shortNames, toolNames, tools,
 } from './model';
-import { historical, level, moment, origins, outlook, percentLeft, quotaOf, until, windowName } from './quota';
+import { asOf, details, historical, level, origins, percentLeft, quotaOf, windowName } from './quota';
 import { doing, keyOf, label, status, waits } from './sessions';
 
 type Model = { tool: Tool; model: string | null };
@@ -68,16 +68,29 @@ export const followed = (view: LiveView) => tools.filter((tool) => view.tools.in
 export const several = (view: LiveView) => view.tools.length > 1;
 const tokens = (c: Counts) => c.input_tokens + c.output_tokens;
 
-/** What one tool is doing, what it has left and what it used. */
+/** What is left of a subscription in as few words as possible. Only what runs low has a color. */
+export function Remains({ quota, now }: { quota: Quota; now: string }) {
+  const since = asOf(quota, now);
+  return (
+    <>
+      {quota.windows.map((w) => (
+        <span key={w.minutes} data-level={w.left == null || historical(quota) ? undefined : level(w.left)}>
+          {windowName(w.minutes)} {w.left == null ? '已重置' : percentLeft(w.left)}
+        </span>
+      ))}
+      {since && <span className="since">截至 {since}</span>}
+    </>
+  );
+}
+
+/** What one tool is doing and what it used. What it has left is a footnote that tells more when pointed at. */
 function AppCard({ view, tool }: { view: LiveView; tool: Tool }) {
   const offline = view.offline.includes(tool);
   const tasks = view.tasks.filter((t) => t.tool === tool);
   // The first one is the most urgent.
   const busy = !offline && tasks.find((t) => waits(t) || t.state === 'running');
   const quota = quotaOf(view, tool);
-  const previous = quota && historical(quota);
   const { today, recent } = view.split.find((part) => part.tool === tool)!;
-  const { name, update, refresh, missing } = origins[tool];
   return (
     <section className="card app" data-tool={tool}>
       <div className="who" data-state={busy ? busy.state : undefined}>
@@ -85,25 +98,6 @@ function AppCard({ view, tool }: { view: LiveView; tool: Tool }) {
         <h2>{toolNames[tool]}</h2>
         <span className="state">{offline ? '暂时读不到日志' : doing(tasks)}</span>
       </div>
-      {quota ? quota.windows.map((w) => {
-        const [reset, next] = outlook(w, tool, view.now);
-        return (
-          <div className="limit" key={w.minutes} data-level={w.left == null ? 'gone' : previous ? 'old' : level(w.left)}>
-            <span>{windowName(w.minutes)}</span>
-            <b title={w.left != null && tool === 'claude' ? `Claude 已用 ${100 - w.left}%` : undefined}>
-              {w.left == null ? '—' : <><small>{previous ? '上次剩余' : '剩余'}</small> {percentLeft(w.left)}</>}
-            </b>
-            <span className="reset">
-              {previous && w.left != null ? '等待 Claude 更新' : <>
-                {reset}
-                {next && <>，<span>{next}</span></>}
-                {w.left != null && w.resets && <span className="until"> · 还有 {until(w.resets, view.now)}</span>}
-              </>}
-            </span>
-            <span className="meter" aria-hidden><i style={{ width: (w.left ?? 0) + '%' }} /></span>
-          </div>
-        );
-      }) : <div className="noQuota"><b>暂无额度数据</b>{missing}</div>}
       <div className="amounts">
         {([['今日', today], ['近 5 分钟', recent]] as const).map(([title, { total, input, output }]) => (
           <div key={title}>
@@ -113,28 +107,13 @@ function AppCard({ view, tool }: { view: LiveView; tool: Tool }) {
           </div>
         ))}
       </div>
-      {quota && (
-        <small className="seen" data-age={quota.age} title={update}>
-          额度更新于 {moment(quota.seen, view.now)}
-          {{
-            fresh: ' · 来自 ' + name,
-            unused: '，之后本机没有新的调用',
-            behind: '，之后又用过',
-          }[quota.age]}
-          {refresh && <span>{!previous && '使用重置卡后，'}{refresh}</span>}
-        </small>
-      )}
+      <div className="quota" tabIndex={0}>
+        {quota ? <><span>额度剩余</span><Remains quota={quota} now={view.now} /></> : '暂无额度数据'}
+        <div className="tip">
+          {(quota ? details(quota, view.now) : [origins[tool].missing]).map((line) => <div key={line}>{line}</div>)}
+        </div>
+      </div>
     </section>
-  );
-}
-
-function Apps({ view }: { view: LiveView }) {
-  // The rows of both cards line up, whoever has more of them.
-  const limits = Math.max(1, ...view.quotas.map((q) => q.windows.length));
-  return (
-    <div className="apps" data-both={several(view) || undefined} style={{ '--limits': limits } as CSSProperties}>
-      {followed(view).map((tool) => <AppCard key={tool} view={view} tool={tool} />)}
-    </div>
   );
 }
 
@@ -331,7 +310,9 @@ export function LivePage({ live: { view, colors, error }, busy, connect, open }:
       )}
       {view && (
         <>
-          <Apps view={view} />
+          <div className="apps" data-both={several(view) || undefined}>
+            {followed(view).map((tool) => <AppCard key={tool} view={view} tool={tool} />)}
+          </div>
           <Sessions view={view} paint={paint} open={open} />
           <Minutes view={view} colors={colors} paint={paint} />
           {view.calls.length > 0 && <Calls view={view} paint={paint} />}

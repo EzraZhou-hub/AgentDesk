@@ -3,10 +3,10 @@ import './island.css';
 import { type PointerEvent, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Channel, invoke } from '@tauri-apps/api/core';
-import { Icon, Mark } from './Charts';
-import { followed, several, useLive } from './Live';
+import { Icon } from './Charts';
+import { Remains, followed, several, useLive } from './Live';
 import { type Alert, type LiveView, type Task, effortLabel, leaf, shortNames } from './model';
-import { historical, level, moment, percentLeft, quotaOf, resetAt, tightest, windowName } from './quota';
+import { details, historical, level, moment, percentLeft, quotaOf, resetAt, windowName } from './quota';
 import { brief, doing, elapsed, keyOf, label, waits } from './sessions';
 import type { IslandSettings, NotifySettings } from './Settings';
 
@@ -53,24 +53,6 @@ function useNews<T>(view: LiveView | null | undefined, kind: (alert: Alert) => T
     return () => clearTimeout(timer);
   }, [news]);
   return news?.about;
-}
-
-/** The tightest window of each tool, small, at the end of the line. */
-function Gauges({ view }: { view: LiveView }) {
-  const gauges = followed(view).flatMap((tool) => {
-    const quota = quotaOf(view, tool);
-    if (quota && historical(quota)) {
-      return <span className="gauge" key={tool}> {shortNames[tool]} 待更新</span>;
-    }
-    const w = tightest(quota?.windows ?? []);
-    return !w ? [] : (
-      <span className="gauge" key={tool} data-level={level(w.left)} data-age={quota!.age}
-        title={`${shortNames[tool]} ${windowName(w.minutes)}额度剩余`}>
-        {' '}{several(view) && shortNames[tool] + ' '}{percentLeft(w.left)}
-      </span>
-    );
-  });
-  return gauges.length > 0 && <span className="gauges">额度{gauges}</span>;
 }
 
 /** Fit the island around its line or its card. */
@@ -133,7 +115,7 @@ function Line({ view, error, warning, about, more }: {
       <>
         <i className="dot" data-level={level(left)} />
         <span>{both && shortNames[warning.tool] + ' '}{windowName(warning.minutes)}额度只剩</span>
-        <b className="gauge" data-level={level(left)}>{percentLeft(left)}</b>
+        <b data-level={level(left)}>{percentLeft(left)}</b>
         {at && <span className="dim">{at} 重置</span>}
       </>
     );
@@ -174,7 +156,6 @@ function Line({ view, error, warning, about, more }: {
       <>
         <span className="dim">今日</span>
         <b>{short(view.today.total)}</b>
-        <Gauges view={view} />
       </>
     );
   }
@@ -187,7 +168,6 @@ function Line({ view, error, warning, about, more }: {
       <b>{short(first.turn?.total)}</b>
       <span className="dim">{since(first.since)}</span>
       {busy.length > 1 && <span className="badge">+{busy.length - 1}</span>}
-      <Gauges view={view} />
     </>
   );
 }
@@ -226,40 +206,24 @@ function Card({ view }: { view?: LiveView | null }) {
         );
       })}
       {tasks.length > ROOM && <div className="row dim"><span>还有 {tasks.length - ROOM} 个会话</span></div>}
-      {view && followed(view).some((tool) => quotaOf(view, tool)) && (
-        <div className="quotas" data-both={both || undefined}>
-          {followed(view).map((tool) => {
-            const quota = quotaOf(view, tool);
-            const previous = quota && historical(quota);
-            return (
-              <div className="quota" key={tool} data-tool={tool}>
-                {both && <div className="whose"><Mark tool={tool} />{shortNames[tool]} 额度</div>}
-                {quota?.windows.map((w) => (
-                  <div className="limit" key={w.minutes} data-level={w.left == null || previous ? 'gone' : level(w.left)}>
-                    <span>{windowName(w.minutes)}{!both && '额度'}</span>
-                    <span className="meter"><i style={{ width: (previous ? 0 : w.left ?? 0) + '%' }} /></span>
-                    <b>{w.left == null ? '已重置' : (previous ? '上次剩 ' : '剩 ') + percentLeft(w.left)}</b>
-                    <span className="dim">
-                      {w.left == null || previous ? '待更新' : resetAt(w, view.now, true) ?? (w.left < 100 && '重置未知')}
-                    </span>
-                  </div>
-                ))}
-                {!quota && <div className="dim">暂无数据</div>}
-                {quota && quota.age !== 'fresh' && (
-                  <div className="dim note">
-                    更新于 {moment(quota.seen, view.now, true)}{quota.age === 'behind' && '，之后又用过'}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      )}
       {view && (
         <footer>
           <span>今日 <b>{short(view.today.total)}</b></span>
           <span>近 5 分钟 <b>{short(view.recent.total)}</b></span>
         </footer>
+      )}
+      {view && (
+        <div className="quotas">
+          {followed(view).map((tool) => {
+            const quota = quotaOf(view, tool);
+            return quota && (
+              <div className="quota" key={tool} data-tool={tool} title={details(quota, view.now).join('\n')}>
+                <span>{both && shortNames[tool] + ' '}额度剩余</span>
+                <Remains quota={quota} now={view.now} />
+              </div>
+            );
+          })}
+        </div>
       )}
     </>
   );
