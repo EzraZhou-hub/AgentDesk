@@ -7,7 +7,7 @@ pub mod quota;
 mod reconcile;
 mod report;
 
-use chrono::{Local, NaiveDate};
+use chrono::{DateTime, Local, NaiveDate};
 use input::{Issue, Observation};
 pub use input::{Log, ReadMode, counterpart, discover};
 pub use report::{Day, Filter, Group, Query, Report, Totals, query};
@@ -336,6 +336,19 @@ impl Ledger {
 
     pub fn scanned_at(&self) -> &str {
         &self.scanned_at
+    }
+
+    /// When the tool answered.
+    pub fn answers(&self) -> quota::claude::Answers {
+        let mut answers = quota::claude::Answers::default();
+        for event in &self.events {
+            let used = event.last.and_then(Usage::total).is_some_and(|n| n > 0);
+            let time = event.timestamp.as_deref().filter(|_| used);
+            if let Some(Ok(time)) = time.map(DateTime::parse_from_rfc3339) {
+                answers.add(time.with_timezone(&Local));
+            }
+        }
+        answers
     }
 
     pub fn from_logs(

@@ -1,5 +1,9 @@
-use agentdesk_ledger::{Tool, live::State};
-use agentdesk_scanner::live::{Monitor, View, view};
+use agentdesk_ledger::{
+    Tool,
+    live::State,
+    quota::{Age, claude::Answers},
+};
+use agentdesk_scanner::live::{Monitor, Plan, View, view};
 use chrono::{DateTime, Local, TimeDelta, TimeZone};
 use serde_json::{Value, json};
 use std::{
@@ -370,14 +374,15 @@ fn one_locked_log_does_not_hide_the_others() {
 fn quota_comes_from_official_logs_even_idle_ones() {
     let tmp = tempfile::tempdir().unwrap();
     let reset = (noon() + TimeDelta::days(3)).timestamp();
-    let log = |name: &str, provider: &str, time: DateTime<Local>, used: f64| {
+    let log = |name: &str, provider: &str, time: DateTime<Local>, limits: Value| {
         let at = time.to_rfc3339();
+        let usage = json!({"input_tokens": 7, "output_tokens": 0, "total_tokens": 7});
+        let info = json!({"total_token_usage": usage, "last_token_usage": usage});
         let rows = [
             json!({"timestamp": at, "type": "session_meta",
                    "payload": {"id": name, "cwd": DESK, "model_provider": provider}}),
-            json!({"timestamp": at, "type": "event_msg", "payload": {"type": "token_count", "info": null,
-                "rate_limits": {"limit_id": "codex", "secondary": null, "primary":
-                    {"window_minutes": 10080, "used_percent": used, "resets_at": reset}}}}),
+            json!({"timestamp": at, "type": "event_msg",
+                   "payload": {"type": "token_count", "info": info, "rate_limits": limits}}),
         ];
         fs::write(
             tmp.path().join(name),
@@ -385,20 +390,41 @@ fn quota_comes_from_official_logs_even_idle_ones() {
         )
         .unwrap();
     };
+    let week = |used: f64| {
+        json!({"limit_id": "codex", "secondary": null, "primary":
+            {"window_minutes": 10080, "used_percent": used, "resets_at": reset}})
+    };
+    let age = || {
+        let mut monitor = Monitor::open(tmp.path(), Tool::Codex).unwrap();
+        monitor.poll(noon()).unwrap();
+        let quotas = monitor.view(noon()).quotas;
+        let [quota] = &quotas[..] else {
+            panic!("one tool has one quota: {quotas:?}");
+        };
+        let left: Vec<_> = quota.windows.iter().map(|w| (w.minutes, w.left)).collect();
+        assert_eq!(left, [(10080, Some(60.0))]);
+        assert!(quota.tool == Tool::Codex && quota.file.is_none());
+        quota.age
+    };
     // Yesterday's log is otherwise left unread. A third party's limits are not ours.
-    log("old.jsonl", "openai", noon() - TimeDelta::days(1), 40.0);
     log(
-        "other.jsonl",
-        "custom",
-        noon() - TimeDelta::minutes(1),
-        90.0,
+        "old.jsonl",
+        "openai",
+        noon() - TimeDelta::days(1),
+        week(40.0),
     );
-    let mut monitor = Monitor::open(tmp.path(), Tool::Codex).unwrap();
-    monitor.poll(noon()).unwrap();
-    let quota = monitor.view(noon()).quota.unwrap();
-    let left: Vec<_> = quota.windows.iter().map(|w| (w.minutes, w.left)).collect();
-    assert_eq!(left, [(10080, Some(60.0))]);
-    assert!(quota.stale);
+    let recent = noon() - TimeDelta::minutes(1);
+    log("other.jsonl", "custom", recent, week(90.0));
+    assert_eq!(age(), Age::Unused);
+    // Another old one went on after that and does not say what is left.
+    let credits = json!({"limit_id": "premium", "primary": null, "secondary": null});
+    log(
+        "later.jsonl",
+        "openai",
+        noon() - TimeDelta::hours(23),
+        credits,
+    );
+    assert_eq!(age(), Age::Behind);
 }
 
 /// Writes rows the way Claude Code does: every row opens the file again.
@@ -439,6 +465,97 @@ impl Claude {
     fn title(&self, title: &str) {
         self.write(&json!({"type": "custom-title", "customTitle": title}));
     }
+}
+
+/// Writes down used percentages the way the desktop app of Claude does.
+fn record(file: &Path, version: u64, samples: &[(DateTime<Local>, u64, u64)]) {
+    let row = |&(time, five, week): &(DateTime<Local>, u64, u64)| {
+        json!({"t": time.timestamp_millis(), "org": "secret-5967",
+            "u": {"fh": five, "sd": week}})
+    };
+    let rows: Vec<_> = samples.iter().map(row).collect();
+    let text = json!({"version": version, "samples": rows}).to_string();
+    fs::write(file, text).unwrap();
+}
+
+#[test]
+fn claude_has_its_quota_in_a_file_of_its_own() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ago = |minutes| noon() - TimeDelta::minutes(minutes);
+    let [old, new] = ["old.json", "new.json"].map(|name| tmp.path().join(name));
+    let places = vec![old.clone(), new.clone()];
+    let plan = Plan::new(move || places.clone(), Answers::default());
+    let monitor = Monitor::open(tmp.path(), Tool::Claude).unwrap();
+    let mut monitor = monitor.with_plan(plan);
+    let mut look = || {
+        monitor.poll(noon()).unwrap();
+        let view = monitor.view(noon());
+        assert!(
+            !serde_json::to_string(&view)
+                .unwrap()
+                .contains("secret-5967")
+        );
+        assert!(view.quotas.iter().all(|q| q.tool == Tool::Claude));
+        let quota = view.quotas.into_iter().next()?;
+        let left: Vec<_> = quota.windows.iter().map(|w| w.left.unwrap()).collect();
+        Some((quota.file.unwrap(), left))
+    };
+    assert_eq!(look(), None);
+    record(&old, 2, &[(ago(60), 5, 6)]);
+    assert_eq!(look(), Some((old.clone(), vec![95.0, 94.0])));
+    // The app keeps it somewhere else now.
+    record(&new, 2, &[(ago(30), 10, 20)]);
+    let latest = Some((new.clone(), vec![90.0, 80.0]));
+    assert_eq!(look(), latest);
+    // While it is being written, it still says what it said before.
+    for part in ["", "{\"version\": 2, \"samp"] {
+        fs::write(&new, part).unwrap();
+        assert_eq!(look(), latest);
+    }
+    record(&new, 2, &[(ago(30), 10, 20), (ago(5), 11, 21)]);
+    assert_eq!(look(), Some((new.clone(), vec![89.0, 79.0])));
+    // There is nothing to go by in a form that nobody knows.
+    fs::remove_file(&old).unwrap();
+    record(&new, 3, &[(ago(5), 11, 21)]);
+    assert_eq!(look(), None);
+    // Two writes at once can get the same time, so this one is longer.
+    record(&new, 2, &[(ago(5), 11, 21), (ago(4), 12, 22)]);
+    assert!(look().is_some());
+    fs::remove_file(&new).unwrap();
+    assert_eq!(look(), None);
+}
+
+#[test]
+fn a_reset_goes_by_answers_from_before_and_in_the_log() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("usage.json");
+    let midnight = noon() - TimeDelta::hours(12);
+    let after = |minutes| midnight + TimeDelta::minutes(minutes);
+    // The ledger knows of these. The logs of yesterday are not read again.
+    let mut before = Answers::default();
+    before.add(after(-600));
+    before.add(after(-200));
+    let places = vec![file.clone()];
+    let plan = Plan::new(move || places.clone(), before);
+    let root = tmp.path().join("projects");
+    let mut log = Claude::create(&root, "a", after(130));
+    let monitor = Monitor::open(&root, Tool::Claude).unwrap();
+    let mut monitor = monitor.with_plan(plan);
+    let mut resets = |minutes| {
+        monitor.poll(after(minutes)).unwrap();
+        let quota = monitor.view(after(minutes)).quotas.remove(0);
+        quota.windows[0].resets
+    };
+    record(&file, 2, &[(after(30), 40, 50)]);
+    assert_eq!(resets(31), Some(after(100)));
+    log.prompt();
+    log.answer("msg_1", "tool_use", 7);
+    record(&file, 2, &[(after(30), 40, 50), (after(140), 2, 51)]);
+    assert_eq!(resets(141), Some(after(130 + 300)));
+    // It is not needed any more for what was known by then.
+    log.time = after(150);
+    fs::remove_file(&log.path).unwrap();
+    assert_eq!(resets(151), Some(after(130 + 300)));
 }
 
 #[test]

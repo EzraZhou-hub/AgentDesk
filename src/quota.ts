@@ -1,4 +1,4 @@
-import type { QuotaWindow } from './model';
+import type { LiveView, Quota, QuotaWindow, Tool } from './model';
 
 /** From good to bad. */
 export const levels = ['ok', 'low', 'out'] as const;
@@ -13,11 +13,55 @@ export function windowName(minutes: number) {
 
 export const percentLeft = (left: number) => Math.floor(left) + '%';
 
-/** The clock time, with the date when it is not today. */
-export function moment(time: string, now: string) {
+/** The clock time, with the date when it is not today. In `brief` the weekday does if it is only days away. */
+export function moment(time: string, now: string, brief = false) {
   const t = new Date(time);
   const clock = t.toTimeString().slice(0, 5);
-  return t.toDateString() === new Date(now).toDateString() ? clock : `${t.getMonth() + 1} 月 ${t.getDate()} 日 ${clock}`;
+  if (t.toDateString() === new Date(now).toDateString()) return clock;
+  const near = Math.abs(t.getTime() - Date.parse(now)) < 7 * 86400000;
+  const day = brief && near ? '周' + '日一二三四五六'[t.getDay()] : `${t.getMonth() + 1} 月 ${t.getDate()} 日`;
+  return day + ' ' + clock;
+}
+
+/** When a window starts over. A time that was worked out says so. */
+export const resetAt = ({ resets, estimated }: QuotaWindow, now: string, brief = false) =>
+  resets && (estimated ? '约 ' : '') + moment(resets, now, brief);
+
+/** Where each quota is written down, what brings it up to date, and why there may be none. */
+export const origins: Record<Tool, { name: string; update: string; refresh?: string; missing: string }> = {
+  claude: {
+    name: 'Claude 桌面版',
+    // Its usage page does not do it. The app looks by itself for a day after a right click on its icon.
+    update: 'Claude 桌面版启动时更新，右键点它在任务栏右下角的图标（可能收在「^」里）也会更新，之后 24 小时内自动更新',
+    /** What the user can do about a quota that is behind. */
+    refresh: '右键点 Claude 托盘图标刷新',
+    missing: '没有读到 Claude 桌面版的额度记录。打开 Claude 桌面版，右键点一次它在任务栏右下角的图标（可能收在「^」里），几秒后再看。',
+  },
+  codex: {
+    name: 'Codex 日志',
+    update: '用订阅调用后更新',
+    missing: '没有在 Codex 日志里读到额度记录。用订阅调用一次后再看。',
+  },
+};
+/** What is known of the subscription of a tool. */
+export const quotaOf = ({ quotas }: LiveView, tool: Tool) =>
+  quotas.find((q) => q.tool === tool && q.windows.length > 0);
+
+// A reset card can change Claude's balance even when no calls were logged.
+export const historical = (quota: Quota) => quota.tool === 'claude' && quota.age !== 'fresh';
+
+/** When a window starts over or did so, and then what it waits for. */
+export function outlook(w: QuotaWindow, tool: Tool, now: string) {
+  const at = resetAt(w, now);
+  if (tool === 'claude' && w.minutes === 300 && w.left === 100 && !at) {
+    return ['首次发送消息后开始计时'];
+  }
+  if (w.left != null) return [at ? at + ' 重置' : w.left < 100 ? '重置时间未知' : ''];
+  const past = !!w.resets && Date.parse(w.resets) <= Date.parse(now);
+  return [
+    !at ? '已重置' : `${!past ? '' : w.estimated ? '已于' : '已于 '}${at} 重置`,
+    tool === 'claude' ? '等 Claude 更新' : '下次调用后更新',
+  ];
 }
 
 export function until(time: string, now: string) {

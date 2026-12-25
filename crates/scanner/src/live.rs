@@ -1,4 +1,6 @@
 //! Follows logs while they grow. Reads new rows only, stores nothing.
+pub use crate::plan::Plan;
+
 use crate::{open_source, registry::Registry};
 use agentdesk_ledger::{
     Tool, discover,
@@ -38,8 +40,8 @@ pub struct View {
     pub finished: u64,
     /// Logs that could not be read at the last look.
     pub unreadable: usize,
-    /// Subscription quota of Codex, if any official log has recorded it.
-    pub quota: Option<Shown>,
+    /// The subscription of each tool, as far as it is known.
+    pub quotas: Vec<Shown>,
     #[serde(flatten)]
     pub live: Live,
 }
@@ -96,8 +98,10 @@ pub struct Monitor {
     round: usize,
     finished: u64,
     started: bool,
-    /// Outlives the sessions it came from.
+    /// What Codex told its sessions. Outlives them.
     quota: Quota,
+    /// Claude Code is not told. Its quota is kept elsewhere.
+    plan: Option<Plan>,
     /// Codex keeps names in a file of their own, Claude Code in its logs.
     names: Option<Names>,
     registry: Registry,
@@ -113,9 +117,16 @@ impl Monitor {
             finished: 0,
             started: false,
             quota: Quota::default(),
+            plan: None,
             names: None,
             registry: Registry::default(),
         })
+    }
+
+    /// Watch the subscription of Claude, too.
+    pub fn with_plan(self, plan: Plan) -> Self {
+        let plan = Some(plan);
+        Self { plan, ..self }
     }
 
     pub fn tool(&self) -> Tool {
@@ -144,6 +155,9 @@ impl Monitor {
             Tool::Codex => HashMap::new(),
             Tool::Claude => self.registry.look(&self.root),
         };
+        if let Some(plan) = &mut self.plan {
+            plan.look();
+        }
         let mut known = mem::take(&mut self.logs);
         // Codex only compresses sessions that have been idle for days.
         self.logs = paths
@@ -188,6 +202,9 @@ impl Monitor {
             {
                 let program = session.opened_as().and_then(|id| programs.get(id));
                 session.note(program.copied().unwrap_or_default());
+                if let Some(plan) = &mut self.plan {
+                    plan.add(session.take_answers());
+                }
             }
             tail.forget(now);
         }
@@ -202,6 +219,13 @@ impl Monitor {
 
     pub fn view(&self, now: Time) -> View {
         view(&[self], now)
+    }
+
+    fn quota(&self, now: Time) -> Option<Shown> {
+        match &self.plan {
+            Some(plan) => plan.view(now),
+            None => self.quota.view(now),
+        }
     }
 
     /// What Codex calls a session.
@@ -224,7 +248,7 @@ pub fn view(monitors: &[&Monitor], now: Time) -> View {
         tools: monitors.iter().map(|m| m.tool).collect(),
         finished: monitors.iter().map(|m| m.finished).sum(),
         unreadable: logs().filter(|t| t.failed).count(),
-        quota: monitors.iter().find_map(|m| m.quota.view(now)),
+        quotas: monitors.iter().filter_map(|m| m.quota(now)).collect(),
         live,
     }
 }

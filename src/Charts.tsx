@@ -1,5 +1,5 @@
-import { useEffect, useId, useRef, useState } from 'react';
-import { type Day, type Group, modelEfforts, num } from './model';
+import { Fragment, useEffect, useId, useRef, useState } from 'react';
+import { type Day, type Group, type Tool, modelEfforts, num, toolNames, tools } from './model';
 
 interface Chart {
   setOption: (option: object) => void;
@@ -16,6 +16,15 @@ export function Icon({ id }: { id: string }) {
   return (
     <svg aria-hidden="true" className="fd-icon">
       <use href={'#fd-i-' + id} />
+    </svg>
+  );
+}
+
+/** Tells the tools apart. These are not the logos of their makers. */
+export function Mark({ tool }: { tool: Tool }) {
+  return (
+    <svg className="mark" data-tool={tool} viewBox="0 0 24 24" role="img" aria-label={toolNames[tool]}>
+      <path d={tool === 'claude' ? 'M12 4v16M5.1 8l13.8 8M18.9 8 5.1 16' : 'm6 8 4 4-4 4M13 16h5'} />
     </svg>
   );
 }
@@ -52,11 +61,17 @@ export function scaleLabel(x: number) {
   return x >= 1000 ? +(x / 1000).toFixed(1) + 'k' : x;
 }
 
+/** One line or one part of the bars, with its color and the one behind its numbers. */
+type Layer = { name: string; color: string; label: string; values: number[] };
+
 export function Trend({
-  days, trend, selected, choose, dark,
+  days, trend, both, tool, selected, choose, dark,
 }: {
   days: string[];
   trend: Day[];
+  /** Whether two tools are connected, and the one that is shown if it is not both. */
+  both: boolean;
+  tool?: Tool;
   selected?: string;
   choose: (d: string) => void;
   dark: boolean;
@@ -64,60 +79,87 @@ export function Trend({
   const host = useRef<HTMLDivElement>(null);
   const [mode, setMode] = useState<'bar' | 'line'>('line');
   const line = mode === 'line' && days.length > 1;
-  const byDay = new Map(trend.map((x) => [x.day, x.usage]));
-  const bars = days.map((d) => byDay.get(d));
-  const peak = Math.max(...bars.map((b) => b?.total ?? 0));
-  const highlight = selected ? days.indexOf(selected) : bars.findIndex((b) => b?.total === peak);
+  const byDay = new Map(trend.map((x) => [x.day, x]));
+  const entries = days.map((d) => byDay.get(d));
+  const totals = entries.map((x) => x?.usage.total ?? 0);
+  const highlight = selected ? days.indexOf(selected) : totals.indexOf(Math.max(...totals));
+  const apart = both && !tool;
+  // As everywhere, a tool keeps its color. With only one connected there is nothing to tell apart.
+  const label = (of: Tool) => `--${of}-${dark ? 0 : 1}`;
+  const [first, second, tag] = both && tool ? [`--${tool}-0`, `--${tool}-2`, label(tool)]
+    : ['--chart', '--chart-alt', '--fd-tint'];
+  const layers: Layer[] = apart
+    ? tools.map((of) => ({
+      name: toolNames[of], color: `--${of}-0`, label: label(of), values: entries.map((x) => x?.split[of]?.total ?? 0),
+    }))
+    : line ? [{ name: '总用量', color: first, label: tag, values: totals }]
+    : (['input', 'output'] as const).map((k, i) => ({
+      name: i ? '输出' : '输入', color: i ? second : first, label: tag, values: entries.map((x) => x?.usage[k] ?? 0),
+    }));
 
   useEffect(() => {
     const node = host.current!;
     const chart = window.echarts.init(node);
     const style = getComputedStyle(node);
     const color = (token: string) => style.getPropertyValue(token).trim();
-    const ink = color('--chart');
     const text = color('--fd-text-2');
     const paper = color('--fd-surface');
-    const series = line ? [{
-      type: 'line',
-      silent: true,
-      smooth: 0.24,
-      smoothMonotone: 'x',
-      showAllSymbol: true,
-      symbol: 'circle',
-      lineStyle: { width: 3, color: ink },
-      areaStyle: {
-        color: {
-          type: 'linear', x: 0, y: 0, x2: 0, y2: 1,
-          colorStops: [{ offset: 0, color: ink + '55' }, { offset: 1, color: ink + '03' }],
+    const dense = days.length > 10;
+    // A number goes above its point. The lower line has less room for one: below if the upper line is close,
+    // and nowhere if the axis is as well, or if the days are so close that it would cover the lines.
+    const upper = [...layers].sort((a, b) => b.values[highlight] - a.values[highlight])[0];
+    const close = Math.max(...layers.flatMap((l) => l.values)) / 3;
+    const side = (layer: Layer) => {
+      const value = layer.values[highlight];
+      if (layer === upper) return 'top';
+      if (dense || !value) return undefined;
+      if (upper.values[highlight] - value > close) return 'top';
+      return value > close ? 'bottom' : undefined;
+    };
+    const series = layers.map((layer, i) => {
+      const ink = color(layer.color);
+      return line ? {
+        type: 'line',
+        silent: true,
+        smooth: 0.24,
+        smoothMonotone: 'x',
+        showAllSymbol: true,
+        symbol: 'circle',
+        lineStyle: { width: 3, color: ink },
+        areaStyle: apart ? undefined : {
+          color: {
+            type: 'linear', x: 0, y: 0, x2: 0, y2: 1,
+            colorStops: [{ offset: 0, color: ink + '55' }, { offset: 1, color: ink + '03' }],
+          },
         },
-      },
-      data: bars.map((b, j) => ({
-        value: b?.total ?? 0,
-        symbolSize: j === highlight ? 10 : days.length > 10 ? 0 : 6,
-        itemStyle: { color: j === highlight ? ink : paper, borderColor: j === highlight ? paper : ink, borderWidth: 2 },
-        label: {
-          show: j === highlight,
-          formatter: num(b?.total),
-          position: 'top', distance: 8, color: paper, backgroundColor: color('--fd-tint'),
-          padding: [5, 8], borderRadius: 6, fontSize: 13, fontWeight: 600,
-          align: (j + .5) / days.length < .2 ? 'left' : (j + .5) / days.length > .8 ? 'right' : 'center',
-        },
-      })),
-    }] : (['input', 'output'] as const).map((k, i) => ({
-      type: 'bar',
-      stack: 'sum',
-      barWidth: '50%',
-      barMaxWidth: 44,
-      silent: true,
-      itemStyle: { color: i ? color('--chart-alt') : ink },
-      data: bars.map((b, j) => ({
-        value: b?.[k] ?? 0,
-        itemStyle: {
-          borderRadius: i || !b?.output ? [5, 5, 0, 0] : 0,
-          opacity: !selected || selected === days[j] ? 1 : 0.32,
-        },
-      })),
-    }));
+        data: layer.values.map((value, j) => ({
+          value,
+          symbolSize: j === highlight ? 10 : dense ? 0 : 6,
+          itemStyle: { color: j === highlight ? ink : paper, borderColor: j === highlight ? paper : ink, borderWidth: 2 },
+          label: {
+            show: j === highlight && !!side(layer),
+            formatter: num(value),
+            position: side(layer), distance: 8, color: paper, backgroundColor: color(layer.label),
+            padding: [5, 8], borderRadius: 6, fontSize: 13, fontWeight: 600,
+            align: (j + .5) / days.length < .2 ? 'left' : (j + .5) / days.length > .8 ? 'right' : 'center',
+          },
+        })),
+      } : {
+        type: 'bar',
+        stack: 'sum',
+        barWidth: '50%',
+        barMaxWidth: 44,
+        silent: true,
+        itemStyle: { color: ink },
+        data: layer.values.map((value, j) => ({
+          value,
+          itemStyle: {
+            borderRadius: layers.slice(i + 1).some((l) => l.values[j]) ? 0 : [5, 5, 0, 0],
+            opacity: !selected || selected === days[j] ? 1 : 0.32,
+          },
+        })),
+      };
+    });
     chart.setOption({
       animation: false,
       textStyle: { fontFamily: style.fontFamily },
@@ -126,7 +168,7 @@ export function Trend({
         type: 'category', boundaryGap: true,
         data: days.map((d) => d.slice(5).replace('-', '/')),
         axisTick: { show: false }, axisLine: { show: false },
-        axisLabel: { color: text, fontSize: 12, margin: 14, interval: days.length > 10 ? 4 : 0, hideOverlap: true },
+        axisLabel: { color: text, fontSize: 12, margin: 14, interval: dense ? 4 : 0, hideOverlap: true },
       },
       yAxis: {
         type: 'value', splitNumber: 4, minInterval: 1,
@@ -141,19 +183,19 @@ export function Trend({
       observer.disconnect();
       chart.dispose();
     };
-  }, [days, trend, selected, dark, line]);
+  }, [days, trend, both, tool, selected, dark, line]);
   return (
     <section className="card trend">
       <div className="between">
         <h2>每日用量</h2>
         <div className="legend">
-          <i />{line ? '总用量' : '输入'}
-          {!line && <><i />输出</>}
+          {layers.map(({ name, color }) => <span key={name}><i style={{ background: `var(${color})` }} />{name}</span>)}
         </div>
         {days.length > 1 && (
           <div className="tabs chartMode" role="group" aria-label="图表类型">
             {(['line', 'bar'] as const).map((type) => {
-              const label = type === 'line' ? '总用量折线图' : '输入输出堆叠柱状图';
+              const label = (apart ? '分应用' : type === 'line' ? '总用量' : '输入输出')
+                + (type === 'line' ? '折线图' : '堆叠柱状图');
               return (
                 <button key={type} aria-label={label} title={label}
                   aria-pressed={mode === type} onClick={() => setMode(type)}>
@@ -167,36 +209,58 @@ export function Trend({
       <div className="plot">
         <div ref={host} className="canvas" aria-hidden="true" />
         <div className="hit">
-          {days.map((d, i) => (
-            <button
-              key={d}
-              disabled={!bars[i]}
-              aria-label={d + ' 用量 ' + num(bars[i]?.total) + '，输入 ' + num(bars[i]?.input) + '，输出 ' + num(bars[i]?.output)}
-              aria-pressed={selected === d}
-              onClick={() => choose(d)}
-            >
-              <span style={{ left: ((i + 0.5) / days.length) * 100 + '%' }}>
-                {d} · {num(bars[i]?.total)}
-                <br />输入 {num(bars[i]?.input)}
-                <br />输出 {num(bars[i]?.output)}
-              </span>
-            </button>
-          ))}
+          {days.map((d, i) => {
+            const usage = entries[i]?.usage;
+            const parts = apart ? layers.map(({ name, color, values }) => ({ name, color, value: num(values[i]) })) : [];
+            return (
+              <button
+                key={d}
+                disabled={!usage}
+                aria-label={`${d} 用量 ${num(usage?.total)}` + parts.map((p) => `，${p.name} ${p.value}`).join('')
+                  + `，输入 ${num(usage?.input)}，输出 ${num(usage?.output)}`}
+                aria-pressed={selected === d}
+                onClick={() => choose(d)}
+              >
+                <span style={{ left: ((i + 0.5) / days.length) * 100 + '%' }}>
+                  {d} · {num(usage?.total)}
+                  {parts.map(({ name, color, value }) => (
+                    <Fragment key={name}><br /><i style={{ background: `var(${color})` }} />{name} {value}</Fragment>
+                  ))}
+                  <br />输入 {num(usage?.input)}
+                  <br />输出 {num(usage?.output)}
+                </span>
+              </button>
+            );
+          })}
         </div>
       </div>
     </section>
   );
 }
 
-export function Models({ models, total, onPick }: {
+/** The largest models with their colors. With two tools these say whose it is, and each tool has three of them. */
+function largest(models: Group[], both: boolean) {
+  const taken = { claude: 0, codex: 0 };
+  const colored = models.map((group, i) => {
+    const [tool, other] = group.tools ?? [];
+    const place = !both ? i : tool && !other ? taken[tool]++ : 3;
+    return { group, color: !both ? `var(--series-${i})` : place < 3 ? `var(--${tool}-${place})` : '' };
+  });
+  return colored.filter(({ color }) => color).slice(0, 4);
+}
+
+export function Models({ models, total, both, onPick }: {
   models: Group[];
   total: number;
+  /** Whether two tools are connected, also while only one of them is shown. */
+  both: boolean;
   onPick: (s: string | null) => void;
 }) {
   const [active, setActive] = useState<number>();
-  const items = models.slice(0, 4);
-  const shares = items.map((g) => (100 * g.usage.total) / total);
-  if (models.length > 4) shares.push(Math.max(0, 100 - shares.reduce((a, b) => a + b, 0)));
+  const items = largest(models, both);
+  const others = models.length - items.length;
+  const shares = items.map(({ group }) => (100 * group.usage.total) / total);
+  if (others) shares.push(Math.max(0, 100 - shares.reduce((a, b) => a + b, 0)));
   let offset = 0;
   return (
     <section className="card models">
@@ -213,7 +277,7 @@ export function Models({ models, total, onPick }: {
               const gap = share < 100 ? Math.min(0.65, share / 3) : 0;
               return (
                 <circle key={i} cx="50" cy="50" r="41" pathLength="100"
-                  stroke={'var(--series-' + i + ')'}
+                  stroke={items[i]?.color ?? 'var(--series-4)'}
                   strokeDasharray={(share - gap) + ' 100'} strokeDashoffset={-start}
                   opacity={active == null || active === i ? 1 : 0.28} />
               );
@@ -223,7 +287,7 @@ export function Models({ models, total, onPick }: {
           <small>模型</small>
         </div>
         <div className="modelList">
-          {items.map((g, i) => (
+          {items.map(({ group: g, color }, i) => (
             <button
               key={i}
               onClick={() => onPick(g.name)}
@@ -233,15 +297,15 @@ export function Models({ models, total, onPick }: {
               onMouseLeave={() => setActive(undefined)}
               title={(g.name ?? '未知') + ' · ' + modelEfforts(g) + ' · ' + num(g.usage.total)}
             >
-              <i style={{ background: 'var(--series-' + i + ')' }} />
+              <i style={{ background: color }} />
               <span>{g.name ?? '未知'}<small>{modelEfforts(g)}</small></span>
               <b>{shares[i].toFixed(1)}%<small>{num(g.usage.total)}</small></b>
             </button>
           ))}
-          {models.length > 4 && (
+          {others > 0 && (
             <div>
               <i style={{ background: 'var(--series-4)' }} />
-              其余 {models.length - 4} 个<b>{shares[4].toFixed(1)}%</b>
+              其余 {others} 个<b>{shares[items.length].toFixed(1)}%</b>
             </div>
           )}
         </div>

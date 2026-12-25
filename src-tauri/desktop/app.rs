@@ -7,7 +7,7 @@ use agentdesk_ledger::{
 };
 use agentdesk_scanner::{
     Cancel,
-    live::{self, Monitor},
+    live::{self, Monitor, Plan},
 };
 use chrono::{DateTime, Local, NaiveDate};
 use serde::Serialize;
@@ -107,9 +107,12 @@ impl Desk {
             .name("live".into())
             .spawn(move || {
                 let mut watched = Vec::new();
-                while let Some(sources) = connected.upgrade() {
-                    let roots = roots(&sources.lock().unwrap());
-                    let look = watch(&mut watched, &roots, notify.names(), Local::now());
+                while let Some(connected) = connected.upgrade() {
+                    let sources = connected.lock().unwrap().clone();
+                    let roots = roots(&sources);
+                    let open = |root: &Root| open(&sources, root, sources::plan_files);
+                    let look = watch(&mut watched, &roots, open, notify.names(), Local::now());
+                    drop(sources);
                     let result = match look {
                         Ok(Some((shot, news))) => {
                             notify.tell(news);
@@ -206,11 +209,28 @@ pub async fn dashboard(state: State<'_, Desk>, view: View) -> Result<Value, Stri
         .map_err(|e| e.to_string())?
 }
 
+/// Start to follow a folder. The quota of Claude is in a file in one of `places`.
+fn open(
+    sources: &Sources,
+    (tool, root): &Root,
+    places: impl Fn() -> Vec<PathBuf> + Send + 'static,
+) -> io::Result<Monitor> {
+    let monitor = Monitor::open(root, *tool)?;
+    if *tool != Tool::Claude {
+        return Ok(monitor);
+    }
+    // When it resets can depend on answers that are too old for the monitor.
+    let known = sources.iter().find(|s| s.tool == *tool);
+    let answers = known.map(|s| s.ledger.answers()).unwrap_or_default();
+    Ok(monitor.with_plan(Plan::new(places, answers)))
+}
+
 /// Follow the connected folders. Nothing is watched while there is none. Only
 /// if no folder can be read at all is that an error.
 fn watch(
     watched: &mut Vec<Watched>,
     roots: &[Root],
+    open: impl Fn(&Root) -> io::Result<Monitor>,
     names: bool,
     now: DateTime<Local>,
 ) -> io::Result<Option<(Shot, News)>> {
@@ -221,7 +241,7 @@ fn watch(
         let known = watched.iter().position(|w| w.follows(root));
         let looked = match known.map(|i| &mut watched[i]) {
             Some(same) => Ok(same),
-            None => Monitor::open(&root.1, root.0).map(|monitor| {
+            None => open(root).map(|monitor| {
                 watched.push_mut(Watched {
                     root: root.1.clone(),
                     monitor,
@@ -251,7 +271,7 @@ fn watch(
         }
         // Each on its own, because the first look at a folder is no news.
         let tasks = view.live.tasks.iter().filter(|t| t.tool == tool);
-        let quota = view.quota.as_ref().filter(|_| tool == Tool::Codex);
+        let quota = view.quotas.iter().find(|q| q.tool == tool);
         let more = w.alerts.look(tasks, quota, now);
         news.alerts.extend(more.alerts);
         news.settled.extend(more.settled);
@@ -358,6 +378,118 @@ mod tests {
         })
     }
 
+    /// Without a quota that is kept elsewhere.
+    fn plain(root: &Root) -> io::Result<Monitor> {
+        Monitor::open(&root.1, root.0)
+    }
+
+    /// What the desktop app of Claude writes down for five hours.
+    fn used(file: &Path, time: DateTime<Local>, percent: u64) {
+        let row = json!({"t": time.timestamp_millis(), "org": "o", "u": {"fh": percent}});
+        let text = json!({"version": 2, "samples": [row]}).to_string();
+        std::fs::write(file, text).unwrap();
+    }
+
+    #[test]
+    fn both_quotas_are_watched_and_warn_apart() {
+        let base = tempfile::tempdir().unwrap();
+        let now = Local::now();
+        let roots = [Tool::Codex, Tool::Claude].map(|tool| {
+            let dir = base.path().join(tool.code());
+            std::fs::create_dir(&dir).unwrap();
+            (tool, dir)
+        });
+        let codex = |percent: f64| {
+            let time = now.to_rfc3339();
+            let resets = now.timestamp() + 7200;
+            let window =
+                json!({"window_minutes": 300, "used_percent": percent, "resets_at": resets});
+            let limits = json!({"limit_id": "codex", "primary": window, "secondary": null});
+            let rows = [
+                json!({"timestamp": time, "type": "session_meta",
+                    "payload": {"id": "a", "model_provider": "openai"}}),
+                json!({"timestamp": time, "type": "event_msg",
+                    "payload": {"type": "token_count", "info": null, "rate_limits": limits}}),
+            ];
+            let mut log = std::fs::OpenOptions::new();
+            let log = log.create(true).append(true);
+            let mut log = log.open(roots[0].1.join("a.jsonl")).unwrap();
+            let rows = rows.map(|row| format!("{row}\n")).concat();
+            std::io::Write::write_all(&mut log, rows.as_bytes()).unwrap();
+        };
+        let file = base.path().join("usage.json");
+        let sources = Sources::new();
+        let mut watched = Vec::new();
+        let mut look = || {
+            let open = |root: &Root| {
+                let places = vec![file.clone()];
+                open(&sources, root, move || places.clone())
+            };
+            let look = watch(&mut watched, &roots, open, false, now);
+            let (shot, news) = look.unwrap().unwrap();
+            let quotas = shot.view.quotas.iter();
+            let left: Vec<_> = quotas.map(|q| (q.tool, q.windows[0].left)).collect();
+            let told = news.alerts.iter().map(|alert| match &alert.about {
+                About::Quota(low) => (low.tool, low.window.left),
+                About::Task(_) => panic!("nothing runs"),
+            });
+            (left, told.collect::<Vec<_>>())
+        };
+        let (codex_has, claude_has) = (
+            |left| (Tool::Codex, Some(left)),
+            |left| (Tool::Claude, Some(left)),
+        );
+        codex(90.0);
+        used(&file, now, 40);
+        // It was like that before.
+        let first = vec![codex_has(10.0), claude_has(60.0)];
+        assert_eq!(look(), (first, vec![]));
+        used(&file, now, 82);
+        let second = vec![codex_has(10.0), claude_has(18.0)];
+        assert_eq!(look(), (second.clone(), vec![claude_has(18.0)]));
+        assert_eq!(look(), (second, vec![]));
+        codex(96.0);
+        let third = vec![codex_has(4.0), claude_has(18.0)];
+        assert_eq!(look(), (third, vec![codex_has(4.0)]));
+    }
+
+    #[test]
+    fn a_window_from_before_midnight_is_known_from_the_ledger() {
+        use chrono::TimeZone;
+        let base = tempfile::tempdir().unwrap();
+        let at = |day, hour, minute| {
+            let time = Local.with_ymd_and_hms(2026, 12, day, hour, minute, 0);
+            time.unwrap()
+        };
+        let dir = base.path().join("projects");
+        std::fs::create_dir(&dir).unwrap();
+        let answer = |id: &str, time: DateTime<Local>| {
+            let usage = json!({"input_tokens": 40, "output_tokens": 0});
+            let message = json!({"id": id, "model": "m", "content": [], "usage": usage});
+            let time = time.to_rfc3339();
+            json!({"type": "assistant", "sessionId": "a", "timestamp": time, "message": message})
+        };
+        let rows = [
+            answer("msg_1", at(14, 10, 0)),
+            answer("msg_2", at(14, 20, 43)),
+        ];
+        let text = rows.map(|row| format!("{row}\n")).concat();
+        std::fs::write(dir.join("a.jsonl"), text).unwrap();
+        let file = base.path().join("usage.json");
+        used(&file, at(15, 0, 20), 40);
+        let known = vec![source(Tool::Claude, &dir, false)];
+        let resets = |sources: &Sources| {
+            let (root, file) = ((Tool::Claude, dir.clone()), file.clone());
+            let mut monitor = open(sources, &root, move || vec![file.clone()]).unwrap();
+            monitor.poll(at(15, 0, 30)).unwrap();
+            let view = monitor.view(at(15, 0, 30));
+            assert_eq!(view.live.today.total, 0);
+            view.quotas[0].windows[0].resets
+        };
+        assert_eq!(resets(&known), Some(at(15, 1, 40)));
+        assert_eq!(resets(&Sources::new()), None);
+    }
+
     #[test]
     fn background_monitor_reads_new_logs_without_webview_requests() {
         let base = tempfile::tempdir().unwrap();
@@ -461,7 +593,7 @@ mod tests {
         let mut watched = Vec::new();
         let mut look = |roots: &[&Root]| {
             let roots: Vec<Root> = roots.iter().copied().cloned().collect();
-            let look = watch(&mut watched, &roots, false, now).ok()?;
+            let look = watch(&mut watched, &roots, plain, false, now).ok()?;
             Some(look.map(|(shot, _)| (shot.view.live.today.total, shot.offline)))
         };
         let sees = |tokens, offline: &[Tool]| Some(Some((tokens, offline.to_vec())));
@@ -521,7 +653,8 @@ mod tests {
         let mut watched = Vec::new();
         let mut look = |roots: &[&Root]| {
             let roots: Vec<Root> = roots.iter().copied().cloned().collect();
-            let (shot, news) = watch(&mut watched, &roots, false, now).unwrap().unwrap();
+            let look = watch(&mut watched, &roots, plain, false, now);
+            let (shot, news) = look.unwrap().unwrap();
             assert_eq!(shot.alerts.len(), news.alerts.len());
             let mut told: Vec<_> = news
                 .alerts

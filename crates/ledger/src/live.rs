@@ -7,7 +7,7 @@ pub use claude::{Doing, Open, Program};
 use crate::{
     Tool, Totals, Usage,
     input::{label, time, turn_effort},
-    quota::{self, Quota},
+    quota::{self, Quota, claude::Answers},
 };
 use chrono::{DateTime, Local, TimeDelta};
 use serde::Serialize;
@@ -157,6 +157,7 @@ pub struct Session {
     /// Only the official provider's limits are the subscription's.
     official: bool,
     quota: Quota,
+    answers: Answers,
     program: Program,
     reader: claude::Reader,
 }
@@ -210,6 +211,7 @@ pub struct Task {
 
 #[derive(Debug, Serialize)]
 pub struct Series {
+    pub tool: Tool,
     pub model: Option<String>,
     /// One total per minute, oldest first. The last minute is still open.
     pub minutes: Vec<u128>,
@@ -400,12 +402,14 @@ impl Session {
                 self.answered();
             }
             (Some("event_msg"), Some("token_count"), Some(at)) => {
-                if self.official
-                    && let Some(seen) = quota::reading(&p["rate_limits"], at)
-                {
-                    self.quota.add(&seen);
+                let called = self.count(&p["info"], at);
+                if self.official {
+                    match quota::reading(&p["rate_limits"], at) {
+                        Some(seen) => self.quota.add(&seen),
+                        None if called => self.quota.miss(at),
+                        None => {}
+                    }
                 }
-                self.count(&p["info"], at);
             }
             _ => {}
         }
@@ -427,7 +431,8 @@ impl Session {
         calls.map(|c| c.since).min()
     }
 
-    fn count(&mut self, info: &Value, time: Time) {
+    /// Returns whether it was a new call.
+    fn count(&mut self, info: &Value, time: Time) -> bool {
         let read = |key: &str| {
             serde_json::from_value::<Usage>(info[key].clone())
                 .ok()
@@ -438,14 +443,14 @@ impl Session {
         self.total = total.or(before);
         // Codex writes the same counts again when only the rate limits changed.
         if total.is_some() && total == before {
-            return;
+            return false;
         }
         let last = read("last_token_usage").or_else(|| total?.delta(before?).ok());
         let Some((usage, tokens)) = last.and_then(|u| u.total().map(|n| (u, n))) else {
-            return;
+            return false;
         };
         if tokens == 0 {
-            return;
+            return false;
         }
         self.window = info["model_context_window"].as_u64().or(self.window);
         if let Some(turn) = self.open_turn() {
@@ -465,6 +470,7 @@ impl Session {
                 .filter(|n| *n > 0)
                 .map(|n| tokens as f64 / n as f64),
         });
+        true
     }
 
     /// Whether the log was written to recently, or will be before long.
@@ -477,6 +483,11 @@ impl Session {
     /// Hand over the quota readings taken in since the last call.
     pub fn take_quota(&mut self) -> Quota {
         std::mem::take(&mut self.quota)
+    }
+
+    /// The same for when Claude Code answered, which its quota depends on.
+    pub fn take_answers(&mut self) -> Answers {
+        std::mem::take(&mut self.answers)
     }
 
     /// Forget calls that no view needs any more.
@@ -710,13 +721,15 @@ pub fn summarize<'a>(sessions: impl IntoIterator<Item = &'a Session>, now: Time)
         // A clock that runs slightly behind puts the newest call in this minute.
         let age = (minute(now) - minute(call.time)).max(0) as usize;
         if let Some(slot) = (MINUTES - 1).checked_sub(age) {
-            chart.entry(&call.model).or_insert_with(|| vec![0; MINUTES])[slot] +=
+            let key = (call.tool, &call.model);
+            chart.entry(key).or_insert_with(|| vec![0; MINUTES])[slot] +=
                 u128::from(call.usage.total().unwrap_or_default());
         }
     }
     let mut chart: Vec<_> = chart
         .into_iter()
-        .map(|(model, minutes)| Series {
+        .map(|((tool, model), minutes)| Series {
+            tool,
             model: model.clone(),
             minutes,
         })

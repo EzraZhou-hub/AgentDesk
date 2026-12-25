@@ -28,6 +28,13 @@ export const wayBack = ({ tool, client }: Task) =>
   tool === 'claude' && client === 'desktop' ? '打开 Claude' : '回到会话';
 /** These do not go on without the user. */
 export const waits = ({ state }: { state: State }) => ['approval', 'asking', 'failed'].includes(state);
+/** What goes on in some sessions, in a few words. */
+export function doing(tasks: Task[]) {
+  const waiting = tasks.filter(waits).length;
+  const running = tasks.filter((t) => t.state === 'running').length;
+  return [waiting && waiting + ' 个等你处理', running && running + ' 个正在调用'].filter(Boolean).join(' · ')
+    || (tasks.length ? '没有进行中的调用' : '近 30 分钟没有调用');
+}
 /** Tells the sessions of one project apart. */
 export const label = (task: Task, now: string) =>
   task.name ?? (task.opened ? moment(task.opened, now) + ' 开始' : '');

@@ -1,6 +1,12 @@
 export type Tool = 'codex' | 'claude';
+/** In the order that they have everywhere. */
+export const tools: Tool[] = ['claude', 'codex'];
+export const inOrder = <T extends { tool: Tool }>(items: T[]) =>
+  tools.flatMap((tool) => items.filter((item) => item.tool === tool));
 /** As their makers write them. */
 export const toolNames: Record<Tool, string> = { codex: 'Codex', claude: 'Claude Code' };
+/** What the subscription is called. It also does where there is little room. */
+export const shortNames: Record<Tool, string> = { codex: 'Codex', claude: 'Claude' };
 
 export type Totals = {
   total: number;
@@ -9,8 +15,16 @@ export type Totals = {
   cached_input: number | null;
   reasoning_output: number | null;
 };
-export type Day = { day: string; usage: Totals; included: number; review: number };
-export type Group = { name: string | null; usage: Totals; reasoning_efforts?: (string | null)[] };
+export type Day = {
+  day: string;
+  usage: Totals;
+  /** What each tool has of it. */
+  split: Partial<Record<Tool, Totals>>;
+  included: number;
+  review: number;
+};
+/** Models also know what used them. */
+export type Group = { name: string | null; usage: Totals; reasoning_efforts?: (string | null)[]; tools?: Tool[] };
 
 const efforts = new Map([
   ['none', '关闭'], ['minimal', '最低'], ['low', '低'],
@@ -140,11 +154,19 @@ export type Task = {
   resets: string | null;
   models: LiveModel[];
 };
-/** One subscription window. `left` is unknown once it has reset. */
-export type QuotaWindow = { minutes: number; left: number | null; resets: string };
-export type Quota = { seen: string; stale: boolean; windows: QuotaWindow[] };
+/** One subscription window. `left` is unknown once it has reset. Claude's reset times are worked out. */
+export type QuotaWindow = { minutes: number; left: number | null; resets: string | null; estimated: boolean };
+export type Quota = {
+  tool: Tool;
+  seen: string;
+    /** Claude falls behind as soon as a newer answer arrives. Codex allows for delayed readings. */
+  age: 'fresh' | 'unused' | 'behind';
+  /** Where it was read, if that is not the logs. */
+  file: string | null;
+  windows: QuotaWindow[];
+};
 /** Something worth a word, about a session or about a subscription window. */
-export type Alert = { at: string; task?: Task; quota?: QuotaWindow };
+export type Alert = { at: string; task?: Task; quota?: QuotaWindow & { tool: Tool } };
 export type LiveView = {
   now: string;
   /** Those that are followed, and those of them whose logs cannot be read right now. */
@@ -152,15 +174,16 @@ export type LiveView = {
   offline: Tool[];
   finished: number;
   unreadable: number;
-  quota?: Quota | null;
+  /** Only those that are known. */
+  quotas: Quota[];
   today: Totals;
   recent: Totals;
   split: { tool: Tool; today: Totals; recent: Totals }[];
   tasks: Task[];
   /** Those of the last moments. */
   alerts: Alert[];
-  chart: { model: string | null; minutes: number[] }[];
-  calls: { time: string; project: string | null; model: string | null; usage: Counts }[];
+  chart: { tool: Tool; model: string | null; minutes: number[] }[];
+  calls: { tool: Tool; time: string; project: string | null; model: string | null; usage: Counts }[];
 };
 export type Section = 'live' | 'overview' | 'events' | 'files';
 export type Dimension = 'project' | 'model' | 'session';

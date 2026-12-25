@@ -56,6 +56,9 @@ pub struct Group {
     pub usage: Totals,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub reasoning_efforts: BTreeSet<Option<String>>,
+    /// Only for models: what used them.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub tools: BTreeSet<Tool>,
 }
 
 #[derive(Debug, Default, Serialize, serde::Deserialize, Clone)]
@@ -101,6 +104,8 @@ impl Query {
 pub struct Day {
     pub day: NaiveDate,
     pub usage: Totals,
+    /// What each tool has of it.
+    pub split: BTreeMap<Tool, Totals>,
     pub included: usize,
     pub review: usize,
     pub excluded: usize,
@@ -192,6 +197,7 @@ pub fn query<'a>(
                 daily.entry(day).or_insert_with(|| Day {
                     day,
                     usage: Totals::default(),
+                    split: BTreeMap::new(),
                     included: 0,
                     review: 0,
                     excluded: 0,
@@ -214,6 +220,7 @@ pub fn query<'a>(
                     let diff = e.delta.expect("included requires a delta");
                     let day = bucket.expect("included requires a date");
                     day.usage.add(diff);
+                    day.split.entry(e.tool).or_default().add(diff);
                     day.included += 1;
                     report.included += 1;
                     report.confirmed.add(diff);
@@ -224,6 +231,7 @@ pub fn query<'a>(
                     let model = models.entry(&e.model).or_default();
                     model.usage.add(diff);
                     model.reasoning_efforts.insert(e.reasoning_effort.clone());
+                    model.tools.insert(e.tool);
                 }
             }
         }

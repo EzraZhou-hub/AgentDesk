@@ -1,5 +1,6 @@
 import { Icon } from './Charts';
-import { type Connection, type Tool, num, path, toolNames } from './model';
+import { type Connection, type Quota, type Tool, num, path, toolNames } from './model';
+import { origins } from './quota';
 
 /** What a total is made of. The two tools do not write down the same things. */
 const basis: Record<Tool, string> = {
@@ -7,8 +8,14 @@ const basis: Record<Tool, string> = {
   claude: '每次回答记录的用量，同一次回答只计一次。输入已含缓存输入和缓存写入，输出已含推理。',
 };
 
-function Details({ connection: { tool, files, scanned_at, cache } }: { connection: Connection }) {
+const second = (time: string) => time.slice(0, 19).replace('T', ' ');
+
+function Details({ connection: { tool, files, scanned_at, cache }, quotas }: {
+  connection: Connection;
+  quotas?: Quota[];
+}) {
   const { counts, bindings: [{ selected, resolved }] } = cache;
+  const quota = quotas?.find((q) => q.tool === tool);
   return (
     <>
       <h3>{toolNames[tool]} · {num(files)} 份文件</h3>
@@ -16,9 +23,11 @@ function Details({ connection: { tool, files, scanned_at, cache } }: { connectio
         {[
           ['日志源', path(resolved)],
           path(resolved) !== selected && ['选择入口', selected],
-          ['扫描时间', scanned_at.slice(0, 19).replace('T', ' ')],
+          ['扫描时间', second(scanned_at)],
           ['最近扫描', `完整解析 ${counts.full} · 追加 ${counts.appended} · 复用 ${counts.unchanged} · 移除 ${counts.removed}`],
           ['统计口径', basis[tool]],
+          quotas && ['额度来源', !quota ? origins[tool].missing : quota.file ? path(quota.file) : '会话日志里的额度记录'],
+          quota && ['额度更新', `${second(quota.seen)}。${origins[tool].update}。`],
         ].map((row) => row && (
           <div key={row[0]}>
             <dt>{row[0]}</dt>
@@ -31,8 +40,10 @@ function Details({ connection: { tool, files, scanned_at, cache } }: { connectio
 }
 
 /** Which logs are connected, and what can be done about it. */
-export function Sources({ connected, data, busy, autoStart, setAutoStart, update, clear }: {
+export function Sources({ connected, quotas, data, busy, autoStart, setAutoStart, update, clear }: {
   connected: Connection[];
+  /** Not there until the logs are watched. */
+  quotas?: Quota[];
   /** The folder for everything that AgentDesk keeps. */
   data: string;
   busy: boolean;
@@ -50,7 +61,7 @@ export function Sources({ connected, data, busy, autoStart, setAutoStart, update
           选择目录
         </button>
       </div>
-      {connected.map((c) => <Details key={c.tool} connection={c} />)}
+      {connected.map((c) => <Details key={c.tool} connection={c} quotas={quotas} />)}
       <dl>
         <div>
           <dt>数据目录</dt>
@@ -75,7 +86,8 @@ export function Sources({ connected, data, busy, autoStart, setAutoStart, update
         </span>
       </label>
       <p>
-        自动识别会查找 Codex 的 sessions 文件夹和 Claude Code 的 projects 文件夹，只读扫描。
+        自动识别会查找 Claude Code 的 projects 文件夹和 Codex 的 sessions 文件夹，只读扫描。
+        Claude 的额度来自 Claude 桌面版在本机的记录，同样只读。
         手动选择时按日志内容判断是哪一种，只替换那一种。关闭自动识别后，下次启动时可手动加载日志。
       </p>
     </section>

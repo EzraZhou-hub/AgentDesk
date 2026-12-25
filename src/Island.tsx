@@ -3,18 +3,16 @@ import './island.css';
 import { type PointerEvent, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Channel, invoke } from '@tauri-apps/api/core';
-import { Icon } from './Charts';
-import { several, useLive } from './Live';
-import {
-  type Alert, type LiveView, type Quota, type QuotaWindow, type Task, type Tool, effortLabel, leaf,
-} from './model';
-import { level, moment, percentLeft, tightest, windowName } from './quota';
-import { brief, elapsed, keyOf, label, waits } from './sessions';
+import { Icon, Mark } from './Charts';
+import { followed, several, useLive } from './Live';
+import { type Alert, type LiveView, type Task, effortLabel, leaf, shortNames } from './model';
+import { historical, level, moment, percentLeft, quotaOf, resetAt, tightest, windowName } from './quota';
+import { brief, doing, elapsed, keyOf, label, waits } from './sessions';
 import type { IslandSettings, NotifySettings } from './Settings';
 
 /** Size of the window, as in island.rs. */
 const WIDTH = 800;
-const HEIGHT = 460;
+const HEIGHT = 480;
 /** Sessions that the card has room for. */
 const ROOM = 5;
 
@@ -32,8 +30,6 @@ function short(n?: number | null) {
 const percent = (part?: number | null, all = 1) =>
   part == null || !all ? '—' : Math.round((100 * part) / all) + '%';
 const since = (time: string) => elapsed(Date.now() - Date.parse(time));
-/** There is little room, and nobody takes this one for anything else. */
-const shortNames: Record<Tool, string> = { codex: 'Codex', claude: 'Claude' };
 /** One state of one session, which the user has seen or not. */
 const mark = (task: Task) => [keyOf(task), task.state, task.since].join('|');
 
@@ -59,16 +55,22 @@ function useNews<T>(view: LiveView | null | undefined, kind: (alert: Alert) => T
   return news?.about;
 }
 
-/** The tightest window, small, at the end of the line. Named if nothing before it says whose it is. */
-function Gauge({ quota, named }: { quota?: Quota | null; named?: boolean }) {
-  const w = tightest(quota?.windows ?? []);
-  if (!w) return null;
-  return (
-    <span className="gauge" data-level={level(w.left)} data-stale={quota!.stale || undefined}
-      title={windowName(w.minutes) + '额度剩余'}>
-      {named && 'Codex '}额度 {percentLeft(w.left)}
-    </span>
-  );
+/** The tightest window of each tool, small, at the end of the line. */
+function Gauges({ view }: { view: LiveView }) {
+  const gauges = followed(view).flatMap((tool) => {
+    const quota = quotaOf(view, tool);
+    if (quota && historical(quota)) {
+      return <span className="gauge" key={tool}> {shortNames[tool]} 待更新</span>;
+    }
+    const w = tightest(quota?.windows ?? []);
+    return !w ? [] : (
+      <span className="gauge" key={tool} data-level={level(w.left)} data-age={quota!.age}
+        title={`${shortNames[tool]} ${windowName(w.minutes)}额度剩余`}>
+        {' '}{several(view) && shortNames[tool] + ' '}{percentLeft(w.left)}
+      </span>
+    );
+  });
+  return gauges.length > 0 && <span className="gauges">额度{gauges}</span>;
 }
 
 /** Fit the island around its line or its card. */
@@ -114,7 +116,7 @@ function useShape(open: boolean, place?: Place) {
 }
 
 function Line({ view, error, warning, about, more }: {
-  view?: LiveView | null; error: string; warning?: QuotaWindow; about?: Task; more: number;
+  view?: LiveView | null; error: string; warning?: Alert['quota']; about?: Task; more: number;
 }) {
   const both = !!view && several(view);
   /** Where it is, and in which tool if there are two. */
@@ -126,12 +128,13 @@ function Line({ view, error, warning, about, more }: {
   );
   if (warning) {
     const left = warning.left ?? 0;
+    const at = view && resetAt(warning, view.now, true);
     return (
       <>
         <i className="dot" data-level={level(left)} />
-        <span className="name">{both && 'Codex '}{windowName(warning.minutes)}额度只剩</span>
+        <span>{both && shortNames[warning.tool] + ' '}{windowName(warning.minutes)}额度只剩</span>
         <b className="gauge" data-level={level(left)}>{percentLeft(left)}</b>
-        <span className="dim">{moment(warning.resets, view?.now ?? warning.resets)} 重置</span>
+        {at && <span className="dim">{at} 重置</span>}
       </>
     );
   }
@@ -171,7 +174,7 @@ function Line({ view, error, warning, about, more }: {
       <>
         <span className="dim">今日</span>
         <b>{short(view.today.total)}</b>
-        <Gauge quota={view.quota} named={both} />
+        <Gauges view={view} />
       </>
     );
   }
@@ -184,7 +187,7 @@ function Line({ view, error, warning, about, more }: {
       <b>{short(first.turn?.total)}</b>
       <span className="dim">{since(first.since)}</span>
       {busy.length > 1 && <span className="badge">+{busy.length - 1}</span>}
-      {task.tool === 'codex' && <Gauge quota={view.quota} />}
+      <Gauges view={view} />
     </>
   );
 }
@@ -192,14 +195,9 @@ function Line({ view, error, warning, about, more }: {
 function Card({ view }: { view?: LiveView | null }) {
   const tasks = view?.tasks ?? [];
   const both = !!view && several(view);
-  const waiting = tasks.filter(waits).length;
-  const running = tasks.filter((t) => t.state === 'running').length;
   return (
     <>
-      <div className="summary">
-        {[waiting && waiting + ' 个等你处理', running && running + ' 个正在调用'].filter(Boolean).join(' · ')
-          || (!view ? '还没有读到日志' : tasks.length ? '没有进行中的调用' : '近 30 分钟没有调用')}
-      </div>
+      <div className="summary">{view ? doing(tasks) : '还没有读到日志'}</div>
       {!!tasks.length && <div className="row head"><span /><span>本轮</span><span>缓存</span><span>上下文</span></div>}
       {/* What helpers use is in the main window. */}
       {tasks.slice(0, ROOM).map((task) => {
@@ -228,17 +226,33 @@ function Card({ view }: { view?: LiveView | null }) {
         );
       })}
       {tasks.length > ROOM && <div className="row dim"><span>还有 {tasks.length - ROOM} 个会话</span></div>}
-      {!!view?.quota?.windows.length && (
-        <div className="quota" data-stale={view.quota.stale || undefined}>
-          {view.quota.windows.map(({ minutes, left, resets }) => (
-            <div className="limit" key={minutes} data-level={left == null ? 'gone' : level(left)}>
-              <span>{both && 'Codex '}{windowName(minutes)}额度</span>
-              <span className="meter"><i style={{ width: (left ?? 0) + '%' }} /></span>
-              <b>{left == null ? '已重置' : '剩 ' + percentLeft(left)}</b>
-              <span className="dim">{left == null ? '待更新' : moment(resets, view.now)}</span>
-            </div>
-          ))}
-          {view.quota.stale && <div className="dim note">可能过时，更新于 {moment(view.quota.seen, view.now)}</div>}
+      {view && followed(view).some((tool) => quotaOf(view, tool)) && (
+        <div className="quotas" data-both={both || undefined}>
+          {followed(view).map((tool) => {
+            const quota = quotaOf(view, tool);
+            const previous = quota && historical(quota);
+            return (
+              <div className="quota" key={tool} data-tool={tool}>
+                {both && <div className="whose"><Mark tool={tool} />{shortNames[tool]} 额度</div>}
+                {quota?.windows.map((w) => (
+                  <div className="limit" key={w.minutes} data-level={w.left == null || previous ? 'gone' : level(w.left)}>
+                    <span>{windowName(w.minutes)}{!both && '额度'}</span>
+                    <span className="meter"><i style={{ width: (previous ? 0 : w.left ?? 0) + '%' }} /></span>
+                    <b>{w.left == null ? '已重置' : (previous ? '上次剩 ' : '剩 ') + percentLeft(w.left)}</b>
+                    <span className="dim">
+                      {w.left == null || previous ? '待更新' : resetAt(w, view.now, true) ?? (w.left < 100 && '重置未知')}
+                    </span>
+                  </div>
+                ))}
+                {!quota && <div className="dim">暂无数据</div>}
+                {quota && quota.age !== 'fresh' && (
+                  <div className="dim note">
+                    更新于 {moment(quota.seen, view.now, true)}{quota.age === 'behind' && '，之后又用过'}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
       {view && (
@@ -263,7 +277,10 @@ function Island() {
   const waiting = view?.tasks.filter((t) => waits(t) && !seen.includes(mark(t))) ?? [];
   const ended = (t?: Task) => (t?.state === 'finished' || t?.state === 'stalled') && t;
   const notice = useNews(view, ({ task }) => ended(task), prefs?.noticeSeconds ?? 5);
-  const warning = useNews(view, ({ quota }) => quota, 8);
+  const recent = useNews(view, ({ quota }) => quota, 8);
+  const current = recent && view && quotaOf(view, recent.tool);
+  const warning = current && !historical(current) &&
+    current.windows.some((w) => w.minutes === recent?.minutes && w.left === recent.left) ? recent : undefined;
   const about = warning ? undefined : waiting[0] ?? (notice || undefined);
   const [over, setOver] = useState(false);
   const [pinned, setPinned] = useState(() => localStorage.islandPinned === 'on');

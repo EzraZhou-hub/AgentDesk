@@ -1,6 +1,7 @@
 use agentdesk_ledger::{
     Tool,
     live::{Client, Doing, Failure, Live, Open, Program, Session, State, Task, summarize},
+    quota::claude::Answers,
 };
 use chrono::{DateTime, Local, TimeDelta, TimeZone};
 use serde_json::{Value, json};
@@ -597,4 +598,62 @@ fn each_tool_adds_up_on_its_own() {
         .map(|p| (p.tool, p.today.total, p.recent.total))
         .collect();
     assert_eq!(split, [(Tool::Codex, 30, 30), (Tool::Claude, 110, 110)]);
+}
+
+#[test]
+fn the_chart_keeps_tools_apart() {
+    let mut claude = Log::new("a");
+    claude.model = "same";
+    claude.prompt(at(0, 0));
+    claude.answer(at(0, 1), "msg_1", "tool_use");
+    let mut codex = Session::default();
+    let usage = json!({"input_tokens": 30, "output_tokens": 0});
+    for row in [
+        json!({"type": "turn_context", "payload": {"model": "same"}}),
+        json!({"timestamp": at(0, 2).to_rfc3339(), "type": "event_msg", "payload": {
+            "type": "token_count", "info": {"total_token_usage": usage, "last_token_usage": usage}}}),
+    ] {
+        codex.apply(row.to_string().as_bytes());
+    }
+    let live = summarize([&claude.session, &codex], at(0, 5));
+    let chart: Vec<_> = live
+        .chart
+        .iter()
+        .map(|s| (s.tool, s.model.as_deref(), s.minutes[29]))
+        .collect();
+    let same = Some("same");
+    assert_eq!(chart, [(Tool::Claude, same, 110), (Tool::Codex, same, 30)]);
+}
+
+#[test]
+fn answers_and_limits_are_handed_over() {
+    let mut log = Log::new("a");
+    let nothing = Answers::default;
+    log.prompt(at(0, 0));
+    assert_eq!(log.session.take_answers(), nothing());
+    log.answer(at(3, 0), "msg_1", "tool_use");
+    log.answer(at(3, 5), "msg_1", "tool_use");
+    log.answer(at(14, 0), "msg_2", "end_turn");
+    let mut known = nothing();
+    known.add(at(3, 0));
+    known.add(at(14, 0));
+    assert_eq!(log.session.take_answers(), known);
+    assert_eq!(log.session.take_answers(), nothing());
+
+    // Only the five hours are known to end when this says so.
+    let resets = at(90, 0).timestamp();
+    let mut told = nothing();
+    told.limit(resets);
+    for (kind, known) in [
+        (json!("five_hour"), told),
+        (json!("seven_day"), nothing()),
+        (Value::Null, nothing()),
+    ] {
+        log.prompt(at(20, 0));
+        let limits = json!({"rateLimitType": kind, "status": "rejected", "resetsAt": resets});
+        let code = "usage_limit_reached";
+        assert!(log.error(at(20, 1), "stop_sequence", "rate_limit", code, limits));
+        assert_eq!(log.session.take_answers(), known);
+        assert_eq!(log.task(at(20, 2)).resets, Some(at(90, 0)));
+    }
 }

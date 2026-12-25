@@ -2,7 +2,7 @@
 use crate::{
     Tool,
     live::{PATIENCE, QUIET, State, Task},
-    quota::{Left, SAME_WINDOW, Shown},
+    quota::{Age, Left, SAME_WINDOW, Shown},
 };
 use chrono::{DateTime, Local, TimeDelta};
 use serde::Serialize;
@@ -21,7 +21,15 @@ const RECENT: TimeDelta = TimeDelta::seconds(20);
 #[serde(rename_all = "snake_case")]
 pub enum About {
     Task(Task),
-    Quota(Left),
+    Quota(Low),
+}
+
+/// A window that is running out.
+#[derive(Clone, Debug, Serialize)]
+pub struct Low {
+    pub tool: Tool,
+    #[serde(flatten)]
+    pub window: Left,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -47,9 +55,39 @@ pub struct Alerts {
     last: HashMap<String, (State, Time)>,
     /// Everything it was seen doing before.
     known: HashSet<(String, State, Time)>,
-    /// The worst color of each window by length, and when that window resets.
-    limits: HashMap<u64, (Time, u8)>,
+    /// The windows of the subscription by their length.
+    limits: HashMap<u64, Known>,
     recent: Vec<Alert>,
+}
+
+/// How a window was at the last look.
+struct Known {
+    left: f64,
+    resets: Option<Time>,
+    estimated: bool,
+    /// The worst that it was so far.
+    color: u8,
+}
+
+impl Known {
+    /// Whether a window with so much left is still the same one.
+    fn goes_on(&self, window: &Left, left: f64) -> bool {
+        // A reset card can refill the week without changing its deadline.
+        if window.estimated && left == 100.0 && self.left < left {
+            return false;
+        }
+        let Some((before, resets)) = self.resets.zip(window.resets) else {
+            // Within a window, nothing is given back.
+            return left <= self.left;
+        };
+        let apart = (resets - before).num_seconds().abs();
+        if self.estimated || window.estimated {
+            // The more is known, the better the time. The next is a whole window away.
+            apart < window.minutes as i64 * 60 / 2
+        } else {
+            apart <= SAME_WINDOW
+        }
+    }
 }
 
 /// Yellow from a fifth, red from a twentieth, as in quota.ts.
@@ -103,27 +141,40 @@ impl Alerts {
             }
         }
         let mut worse = Vec::new();
-        for window in quota.iter().flat_map(|q| &q.windows) {
-            let color = window.left.map_or(0, color);
+        for (tool, window) in quota
+            .iter()
+            .filter(|q| q.tool != Tool::Claude || q.age == Age::Fresh)
+            .flat_map(|q| q.windows.iter().map(|w| (q.tool, w)))
+        {
+            let Some(left) = window.left else {
+                // It is over, so the next value is from another one.
+                self.limits.remove(&window.minutes);
+                continue;
+            };
+            let color = color(left);
             // A lower value can come back for a while, a new window starts over.
-            let before = self
-                .limits
-                .get(&window.minutes)
-                .filter(|(resets, _)| (window.resets - *resets).num_seconds().abs() <= SAME_WINDOW)
-                .map_or(0, |(_, color)| *color);
-            let worst = (window.resets, color.max(before));
-            self.limits.insert(window.minutes, worst);
+            let known = self.limits.get(&window.minutes);
+            let before = known
+                .filter(|known| known.goes_on(window, left))
+                .map_or(0, |known| known.color);
+            let known = Known {
+                left,
+                resets: window.resets,
+                estimated: window.estimated,
+                color: color.max(before),
+            };
+            self.limits.insert(window.minutes, known);
             if color > before {
-                worse.push(window);
+                let window = window.clone();
+                worse.push((left, Low { tool, window }));
             }
         }
         // Several can change at once. The one that runs out first says enough.
-        let left = |window: &&Left| window.left.unwrap_or_default();
-        let first = worse.into_iter().min_by(|a, b| left(a).total_cmp(&left(b)));
-        if let Some(window) = first.filter(|_| self.started) {
+        let first = worse.into_iter().min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, low)) = first.filter(|_| self.started) {
             news.alerts.push(Alert {
                 at: now,
-                about: About::Quota(window.clone()),
+                about: About::Quota(low),
             });
         }
         self.started = true;
@@ -174,12 +225,30 @@ mod tests {
         let window = |&(minutes, left, resets): &(u64, f64, i64)| Left {
             minutes,
             left: Some(left),
-            resets: at(resets, 0),
+            resets: Some(at(resets, 0)),
+            estimated: false,
         };
         Shown {
+            tool: Tool::Codex,
             seen: at(0, 0),
-            stale: false,
+            age: Age::Fresh,
             windows: windows.iter().map(window).collect(),
+            file: None,
+        }
+    }
+
+    /// Five hours of Claude, whose reset is worked out if it is known at all.
+    fn guess(left: Option<f64>, resets: Option<i64>) -> Shown {
+        let window = Left {
+            minutes: 300,
+            left,
+            resets: resets.map(|minute| at(minute, 0)),
+            estimated: resets.is_some(),
+        };
+        Shown {
+            tool: Tool::Claude,
+            windows: vec![window],
+            ..quota(&[])
         }
     }
 
@@ -187,7 +256,7 @@ mod tests {
     fn told(news: &News) -> Vec<String> {
         let name = |alert: &Alert| match &alert.about {
             About::Task(task) => format!("{} {:?}", task.id.as_ref().unwrap(), task.state),
-            About::Quota(window) => format!("{} {}", window.minutes, window.left.unwrap()),
+            About::Quota(low) => format!("{} {}", low.window.minutes, low.window.left.unwrap()),
         };
         news.alerts.iter().map(name).collect()
     }
@@ -310,5 +379,62 @@ mod tests {
         // The one that runs out first is worth the words.
         assert_eq!(say(&[(300, 5.0, 390), (10080, 3.0, 900)]), ["10080 3"]);
         assert_eq!(say(&[(300, 4.0, 390), (10080, 2.0, 900)]), [""; 0]);
+    }
+
+    #[test]
+    fn a_reset_that_was_worked_out_can_move() {
+        let mut alerts = Alerts::default();
+        let mut say = |shown: Shown| told(&alerts.look(&[], Some(&shown), at(1, 0))).len();
+        assert_eq!(say(guess(Some(40.0), Some(120))), 0);
+        assert_eq!(say(guess(Some(18.0), Some(120))), 1);
+        // It turned out that the window began earlier.
+        assert_eq!(say(guess(Some(18.0), Some(100))), 0);
+        // Somebody was at it elsewhere, so nothing is certain any more.
+        assert_eq!(say(guess(Some(17.0), None)), 0);
+        assert_eq!(say(guess(Some(4.0), None)), 1);
+        assert_eq!(say(guess(Some(4.0), None)), 0);
+        assert_eq!(say(guess(Some(3.0), Some(110))), 0);
+        // Claude says itself when it ends.
+        let mut limit = guess(Some(0.0), Some(130));
+        limit.windows[0].estimated = false;
+        assert_eq!(say(limit), 0);
+        // The next one, by its time, by what is left, and after a gap.
+        assert_eq!(say(guess(Some(3.0), Some(410))), 1);
+        assert_eq!(say(guess(Some(90.0), None)), 0);
+        assert_eq!(say(guess(Some(20.0), None)), 1);
+        assert_eq!(say(guess(None, None)), 0);
+        assert_eq!(say(guess(Some(19.0), None)), 1);
+    }
+
+    #[test]
+    fn a_refilled_week_can_warn_again_but_an_old_snapshot_cannot() {
+        let mut alerts = Alerts::default();
+        let mut say = |left, age| {
+            let mut shown = guess(Some(left), Some(900));
+            shown.windows[0].minutes = 10080;
+            shown.age = age;
+            alerts.look(&[], Some(&shown), at(1, 0)).alerts.len()
+        };
+        assert_eq!(say(30.0, Age::Fresh), 0);
+        assert_eq!(say(10.0, Age::Behind), 0);
+        assert_eq!(say(10.0, Age::Unused), 0);
+        assert_eq!(say(10.0, Age::Fresh), 1);
+        assert_eq!(say(100.0, Age::Fresh), 0);
+        assert_eq!(say(20.0, Age::Fresh), 1);
+        assert_eq!(say(19.0, Age::Fresh), 0);
+    }
+
+    #[test]
+    fn a_warning_says_whose_quota_it_is() {
+        let mut alerts = Alerts::default();
+        alerts.look(&[], Some(&guess(Some(50.0), None)), at(0, 0));
+        let news = alerts.look(&[], Some(&guess(Some(18.0), Some(90))), at(0, 1));
+        let alert = serde_json::to_value(&news.alerts[0]).unwrap();
+        let resets = serde_json::to_value(at(90, 0)).unwrap();
+        assert_eq!(
+            alert["quota"],
+            serde_json::json!({"tool": "claude", "minutes": 300, "left": 18.0,
+                "resets": resets, "estimated": true})
+        );
     }
 }

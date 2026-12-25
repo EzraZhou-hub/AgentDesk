@@ -114,7 +114,7 @@ export function Settings({ theme, setTheme, close }: {
             </select>
           </label>
           {notify && (
-            <Toggle title="显示会话名称" hint="Codex 和 Claude Code 根据对话内容起的名称，显示在主窗口、灵动岛和通知里。"
+            <Toggle title="显示会话名称" hint="Claude Code 和 Codex 根据对话内容起的名称，显示在主窗口、灵动岛和通知里。"
               checked={notify.names} change={(names) => tell({ names })} />
           )}
         </fieldset>
@@ -129,7 +129,7 @@ export function Settings({ theme, setTheme, close }: {
                   checked={notify.attention} change={(attention) => tell({ attention })} />
                 <Toggle title="一轮结束" hint="仅提醒持续至少 1 分钟的轮次。"
                   checked={notify.finished} change={(finished) => tell({ finished })} />
-                <Toggle title="额度偏低" hint="Codex 的额度剩余 20% 和 5% 时各提醒一次。"
+                <Toggle title="额度偏低" hint="Claude 和 Codex 的额度剩余 20% 和 5% 时各提醒一次。"
                   checked={notify.quota} change={(quota) => tell({ quota })} />
                 <label>提示音
                   <select value={notify.sound}

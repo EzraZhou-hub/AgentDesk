@@ -2,7 +2,7 @@
 use crate::jump;
 use agentdesk_ledger::{
     Tool,
-    alerts::{About, Alert, News},
+    alerts::{About, Alert, Low, News},
     live::{Client, Failure, State as Doing, Task},
 };
 use chrono::{DateTime, Days, Local, NaiveTime, TimeDelta};
@@ -229,19 +229,26 @@ impl Toast {
     fn of(alert: &Alert) -> Self {
         let task = match &alert.about {
             About::Task(task) => task,
-            About::Quota(window) => {
+            About::Quota(Low { tool, window }) => {
                 let name = match window.minutes {
                     n if n % 1440 == 0 => format!("{} 天", n / 1440),
                     n if n % 60 == 0 => format!("{} 小时", n / 60),
                     n => format!("{n} 分钟"),
                 };
                 let left = window.left.unwrap_or_default().floor();
+                // The subscription is for more than Claude Code.
+                let plan = match tool {
+                    Tool::Codex => "Codex",
+                    Tool::Claude => "Claude",
+                };
+                let mut texts = vec![format!("{plan} {name}额度只剩 {left}%")];
+                texts.extend(window.resets.map(|resets| {
+                    let about = if window.estimated { "约 " } else { "" };
+                    format!("{about}{} 重置", moment(resets, alert.at))
+                }));
                 return Self {
-                    tag: "quota".into(),
-                    texts: vec![
-                        format!("Codex {name}额度只剩 {left}%"),
-                        format!("{} 重置", moment(window.resets, alert.at)),
-                    ],
+                    tag: format!("quota-{}", tool.code()),
+                    texts,
                     link: None,
                     task: None,
                 };
@@ -701,16 +708,22 @@ mod tests {
         }
     }
 
-    fn quota(minutes: u64, left: f64, resets: Time) -> Alert {
-        let left = Some(left);
+    fn low(tool: Tool, minutes: u64, left: f64, resets: Option<Time>) -> Alert {
+        let window = Left {
+            minutes,
+            left: Some(left),
+            resets,
+            // As it is known: Codex says so, for Claude it is worked out.
+            estimated: tool == Tool::Claude && resets.is_some(),
+        };
         Alert {
             at: at(15, 14, 0),
-            about: About::Quota(Left {
-                minutes,
-                left,
-                resets,
-            }),
+            about: About::Quota(Low { tool, window }),
         }
+    }
+
+    fn quota(minutes: u64, left: f64, resets: Time) -> Alert {
+        low(Tool::Codex, minutes, left, Some(resets))
     }
 
     /// What Windows will read from it: the texts and the link.
@@ -859,6 +872,20 @@ mod tests {
             read(&quota(10080, 3., at(18, 9, 0))).0,
             ["Codex 7 天额度只剩 3%", "12 月 18 日 09:00 重置"]
         );
+    }
+
+    #[test]
+    fn a_low_quota_says_whose_it_is() {
+        let claude = |resets| low(Tool::Claude, 300, 18.9, resets);
+        let title = "Claude 5 小时额度只剩 18%";
+        let known = claude(Some(at(15, 19, 10)));
+        assert_eq!(read(&known).0, [title, "约 19:10 重置"]);
+        // Nothing is said about what is not known.
+        assert_eq!(read(&claude(None)).0, [title]);
+        // One of them must not take the place of the other.
+        let both = [quota(300, 18., at(15, 15, 0)), known];
+        let tags = both.map(|alert| Toast::of(&alert).tag);
+        assert_eq!(tags, ["quota-codex", "quota-claude"]);
     }
 
     #[test]

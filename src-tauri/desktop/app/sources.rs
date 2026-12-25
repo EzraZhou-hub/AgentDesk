@@ -2,7 +2,7 @@
 use agentdesk_ledger::{Ledger, Tool};
 use agentdesk_scanner::{Cancel, Mode, Progress, Request, ScanInfo, clear_cache, recognize};
 use std::{
-    env,
+    env, fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -65,6 +65,41 @@ pub fn usual_folders() -> Vec<(Tool, Result<PathBuf, String>)> {
         .into()
 }
 
+/// Where Claude's desktop app can write down how much of the subscription was
+/// used. It has moved the file before, so older places come later. `moved` is a
+/// folder that replaces all of them.
+fn plan_places(
+    moved: Option<PathBuf>,
+    local: Option<PathBuf>,
+    roaming: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut folders = Vec::new();
+    if let Some(moved) = moved {
+        folders.push(moved);
+    } else {
+        if let Some(local) = local {
+            let apps = fs::read_dir(local.join("Claude-Data"));
+            folders.extend(apps.into_iter().flatten().flatten().map(|app| app.path()));
+            // Windows shows this one to the app itself as the roaming folder.
+            let store = r"Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude";
+            folders.push(local.join(store));
+        }
+        folders.extend(roaming.map(|roaming| roaming.join("Claude")));
+    }
+    let file = |folder: PathBuf| folder.join("plan-usage-history.json");
+    folders.into_iter().map(file).collect()
+}
+
+/// `AGENTDESK_CLAUDE_APP` keeps tests away from what their developer has used.
+pub fn plan_files() -> Vec<PathBuf> {
+    let folder = |name| env::var_os(name).map(PathBuf::from);
+    plan_places(
+        folder("AGENTDESK_CLAUDE_APP"),
+        folder("LOCALAPPDATA"),
+        folder("APPDATA"),
+    )
+}
+
 /// Read the logs in a folder. `progress` gets the tool, how many logs were read
 /// and how many there are.
 fn scan(
@@ -124,7 +159,7 @@ pub fn change(
                 return Ok((None, None));
             };
             let tool = recognize(&root).map_err(|e| format!("无法读取这个文件夹。{e}"))?;
-            let tool = tool.ok_or("没有认出这个文件夹里有 Codex 或 Claude Code 的日志。")?;
+            let tool = tool.ok_or("没有认出这个文件夹里有 Claude Code 或 Codex 的日志。")?;
             let source = scan(tool, root, data, Mode::Refresh, cancel, &mut progress)?;
             let others = sources.iter().filter(|s| s.tool != tool).cloned();
             let mut sources: Sources = others.chain([source]).collect();
@@ -167,7 +202,7 @@ pub fn change(
         }
     }
     if next.is_empty() {
-        let nothing = "没有找到 Codex 或 Claude Code 的日志目录。";
+        let nothing = "没有找到 Claude Code 或 Codex 的日志目录。";
         return Err(problem.unwrap_or_else(|| nothing.into()));
     }
     Ok((Some(next), problem))
@@ -177,8 +212,24 @@ pub fn change(
 mod tests {
     use super::*;
     use agentdesk_ledger::Query;
-    use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn the_quota_file_is_looked_for_in_its_usual_places() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [local, roaming] = ["Local", "Roaming"].map(|name| tmp.path().join(name));
+        let app = local.join("Claude-Data").join("claude_test");
+        fs::create_dir_all(&app).unwrap();
+        let store = r"Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude";
+        let file = |dir: PathBuf| dir.join("plan-usage-history.json");
+        let known = [app, local.join(store), roaming.join("Claude")].map(file);
+        let places = |moved| plan_places(moved, Some(local.clone()), Some(roaming.clone()));
+        assert_eq!(places(None), known);
+        // A test must not see what its developer has used.
+        let moved = tmp.path().join("app");
+        assert_eq!(places(Some(moved.clone())), [file(moved)]);
+        assert!(plan_places(None, None, None).is_empty());
+    }
 
     /// A data folder, and a folder with one log for each tool.
     struct Case {

@@ -1,5 +1,6 @@
 //! Local scan coordination and persistence. The ledger itself has no database dependency.
 pub mod live;
+mod plan;
 mod registry;
 mod storage;
 

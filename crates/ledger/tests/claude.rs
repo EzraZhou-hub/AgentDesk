@@ -1,4 +1,7 @@
-use agentdesk_ledger::{Ledger, Query, ReadMode, Report, Status, Tool, claude, query};
+use agentdesk_ledger::{
+    Ledger, Query, ReadMode, Report, Status, Tool, claude, query, quota::claude::Answers,
+};
+use chrono::{DateTime, Local};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, FileTimes, OpenOptions},
@@ -439,6 +442,23 @@ fn two_tools_add_up_and_stay_apart() {
         .map(|g| (g.name.as_deref().unwrap(), g.usage.total))
         .collect();
     assert_eq!(tools, [("codex", alone.confirmed.total), ("claude", 100)]);
+    // They worked on the same day.
+    let [day] = &both.daily[..] else {
+        panic!("{:?}", both.daily)
+    };
+    assert_eq!(day.usage, both.confirmed);
+    assert_eq!(day.split[&Tool::Codex], alone.confirmed);
+    assert_eq!(day.split[&Tool::Claude].total, 100);
+    // The page looks them up by their codes.
+    let codes = serde_json::to_value(day).unwrap();
+    assert_eq!(codes["split"]["claude"]["total"], 100);
+    let models: Vec<_> = both
+        .models
+        .iter()
+        .map(|g| Vec::from_iter(&g.tools))
+        .collect();
+    assert_eq!(models, [[&Tool::Codex], [&Tool::Claude]]);
+    assert!(both.projects.iter().all(|g| g.tools.is_empty()));
     assert_eq!(both.sources.len(), alone.sources.len() + 1);
     assert_eq!(both.duplicates, alone.duplicates);
     let of = |report: &Report, tool| {
@@ -457,4 +477,25 @@ fn the_sample_adds_up_by_hand() {
     assert_eq!((report.included, report.excluded, report.review), (4, 2, 0));
     let sessions: Vec<_> = report.sessions.iter().map(|g| g.usage.total).collect();
     assert_eq!(sessions, [660, 325]);
+}
+
+#[test]
+fn the_ledger_knows_when_claude_answered() {
+    let case = Case::new();
+    let at = |id, tokens, time: &str| with(plain("a", id, tokens), "/timestamp", json!(time));
+    let times = ["2026-12-14T02:00:01Z", "2026-12-15T09:31:05Z"];
+    let rows = [
+        at("msg_1", 5, times[0]),
+        at("msg_2", 5, times[1]),
+        // Neither says when something was used.
+        at("msg_3", 5, "soon"),
+        at("msg_4", 0, "2026-12-15T12:00:00Z"),
+    ];
+    case.write("a", 0, &rows);
+    let mut known = Answers::default();
+    for time in times {
+        let time = DateTime::parse_from_rfc3339(time).unwrap();
+        known.add(time.with_timezone(&Local));
+    }
+    assert_eq!(case.ledger().answers(), known);
 }

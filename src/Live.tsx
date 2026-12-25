@@ -1,33 +1,45 @@
-import { Fragment, useEffect, useState } from 'react';
+import { type CSSProperties, useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Icon, scaleLabel } from './Charts';
+import { Icon, Mark, scaleLabel } from './Charts';
 import {
-  type Counts, type LiveView, type Quota, type Task, type Totals, effortLabel, leaf, num, path, toolNames,
+  type Counts, type LiveView, type Task, type Tool, type Totals,
+  effortLabel, leaf, num, path, shortNames, toolNames, tools,
 } from './model';
-import { level, moment, percentLeft, until, windowName } from './quota';
-import { keyOf, label, status, waits } from './sessions';
+import { historical, level, moment, origins, outlook, percentLeft, quotaOf, until, windowName } from './quota';
+import { doing, keyOf, label, status, waits } from './sessions';
 
-/** Which model holds which chart color. Free places are undefined. */
-type Colors = (string | null | undefined)[];
+type Model = { tool: Tool; model: string | null };
+/** Which models hold the two colors of each tool. Free places are undefined. */
+type Colors = Record<Tool, (string | null | undefined)[]>;
 type Live = { view?: LiveView | null; colors: Colors; error: string };
-type Paint = (model: string | null) => string;
+type Paint = (of: Model) => string;
 
-/** A model keeps its color for as long as it is on the page. */
+/** A model keeps its color for as long as it is on the page. In the table it only gets one that is left over. */
 function assign(colors: Colors, view: LiveView | null): Colors {
-  const shown = new Set(
-    view && [...view.chart, ...view.tasks.flatMap((t) => t.models), ...view.calls].map((m) => m.model),
-  );
-  const next = colors.map((m) => (m !== undefined && shown.has(m) ? m : undefined));
-  for (const model of shown) {
-    const free = next.indexOf(undefined);
-    if (free >= 0 && !next.includes(model)) next[free] = model;
+  function places(tool: Tool) {
+    const tasks = view?.tasks.flatMap((t) => t.models.map(({ model }) => ({ tool: t.tool, model }))) ?? [];
+    const [busy, past] = [[...view?.chart ?? [], ...tasks], view?.calls ?? []].map((all: Model[]) =>
+      new Set(all.filter((m) => m.tool === tool).map((m) => m.model)));
+    const next = colors[tool].map((m) => (m !== undefined && (busy.has(m) || past.has(m)) ? m : undefined));
+    for (const model of [...busy, ...past]) {
+      if (next.includes(model)) continue;
+      const free = next.indexOf(undefined);
+      const place = free < 0 && busy.has(model) ? next.findIndex((m) => !busy.has(m!)) : free;
+      if (place >= 0) next[place] = model;
+    }
+    return next;
   }
-  return next;
+  return { claude: places('claude'), codex: places('codex') };
 }
+/** Its color among the three of its tool. The last one is for all models without a place. */
+const place = (colors: Colors, { tool, model }: Model) => (colors[tool].indexOf(model) + 3) % 3;
 
 /** Ask once a second, and only after the previous answer. The last view stays up while reading fails. */
 export function useLive() {
-  const [live, setLive] = useState<Live>({ colors: Array(4).fill(undefined), error: '' });
+  const [live, setLive] = useState<Live>(() => {
+    const free = [undefined, undefined];
+    return { colors: { claude: free, codex: free }, error: '' };
+  });
   useEffect(() => {
     let active = true;
     let timer = 0;
@@ -51,43 +63,77 @@ export function useLive() {
 }
 
 const split = (t: Totals) => `输入 ${num(t.input)} · 输出 ${num(t.output)}`;
+export const followed = (view: LiveView) => tools.filter((tool) => view.tools.includes(tool));
 /** Nothing has to be told apart while there is only one. */
 export const several = (view: LiveView) => view.tools.length > 1;
-/** What each tool has of a total. */
-const shares = (view: LiveView, of: 'today' | 'recent') => several(view) && (
-  <small className="shares">
-    {view.split.map((part, i) => (
-      <Fragment key={part.tool}>{i > 0 && ' · '}<span>{toolNames[part.tool]} {num(part[of].total)}</span></Fragment>
-    ))}
-  </small>
-);
 const tokens = (c: Counts) => c.input_tokens + c.output_tokens;
 
-function Tiles({ view }: { view: LiveView }) {
-  const running = view.tasks.filter((t) => t.state === 'running');
-  const models = new Set(running.flatMap((t) => t.models).filter((m) => m.state === 'running').map((m) => m.model));
-  const waiting = view.tasks.filter(waits).length;
-  const tiles = [
-    { title: '正在调用', icon: 'bolt', value: running.length, unit: '个会话',
-      detail: [waiting && waiting + ' 个等你处理', models.size && models.size + ' 个模型'].filter(Boolean).join(' · ')
-        || '没有进行中的调用' },
-    { title: '近 5 分钟', icon: 'timer', value: view.recent.total, detail: split(view.recent),
-      more: shares(view, 'recent') },
-    { title: '今日', icon: 'chart-bar', value: view.today.total, detail: split(view.today),
-      more: shares(view, 'today') },
-  ];
+/** What one tool is doing, what it has left and what it used. */
+function AppCard({ view, tool }: { view: LiveView; tool: Tool }) {
+  const offline = view.offline.includes(tool);
+  const tasks = view.tasks.filter((t) => t.tool === tool);
+  // The first one is the most urgent.
+  const busy = !offline && tasks.find((t) => waits(t) || t.state === 'running');
+  const quota = quotaOf(view, tool);
+  const previous = quota && historical(quota);
+  const { today, recent } = view.split.find((part) => part.tool === tool)!;
+  const { name, update, refresh, missing } = origins[tool];
   return (
-    <div className="metrics">
-      {tiles.map(({ title, icon, value, unit, detail, more }) => (
-        <div className="card metric" key={title}>
-          <span><Icon id={icon} />{title}</span>
-          <strong className={num(value).length > 10 ? 'longValue' : undefined}>
-            {num(value)}{unit && <small>{unit}</small>}
-          </strong>
-          <small>{detail}</small>
-          {more}
-        </div>
-      ))}
+    <section className="card app" data-tool={tool}>
+      <div className="who" data-state={busy ? busy.state : undefined}>
+        <Mark tool={tool} />
+        <h2>{toolNames[tool]}</h2>
+        <span className="state">{offline ? '暂时读不到日志' : doing(tasks)}</span>
+      </div>
+      {quota ? quota.windows.map((w) => {
+        const [reset, next] = outlook(w, tool, view.now);
+        return (
+          <div className="limit" key={w.minutes} data-level={w.left == null ? 'gone' : previous ? 'old' : level(w.left)}>
+            <span>{windowName(w.minutes)}</span>
+            <b title={w.left != null && tool === 'claude' ? `Claude 已用 ${100 - w.left}%` : undefined}>
+              {w.left == null ? '—' : <><small>{previous ? '上次剩余' : '剩余'}</small> {percentLeft(w.left)}</>}
+            </b>
+            <span className="reset">
+              {previous && w.left != null ? '等待 Claude 更新' : <>
+                {reset}
+                {next && <>，<span>{next}</span></>}
+                {w.left != null && w.resets && <span className="until"> · 还有 {until(w.resets, view.now)}</span>}
+              </>}
+            </span>
+            <span className="meter" aria-hidden><i style={{ width: (w.left ?? 0) + '%' }} /></span>
+          </div>
+        );
+      }) : <div className="noQuota"><b>暂无额度数据</b>{missing}</div>}
+      <div className="amounts">
+        {([['今日', today], ['近 5 分钟', recent]] as const).map(([title, { total, input, output }]) => (
+          <div key={title}>
+            <span>{title}</span>
+            <strong>{num(total)}</strong>
+            <small><span>输入 {num(input)}</span> <span>输出 {num(output)}</span></small>
+          </div>
+        ))}
+      </div>
+      {quota && (
+        <small className="seen" data-age={quota.age} title={update}>
+          额度更新于 {moment(quota.seen, view.now)}
+          {{
+            fresh: ' · 来自 ' + name,
+            unused: '，之后本机没有新的调用',
+            behind: '，之后又用过',
+          }[quota.age]}
+          {refresh && <span>{!previous && '使用重置卡后，'}{refresh}</span>}
+        </small>
+      )}
+    </section>
+  );
+}
+
+function Apps({ view }: { view: LiveView }) {
+  // The rows of both cards line up, whoever has more of them.
+  const limits = Math.max(1, ...view.quotas.map((q) => q.windows.length));
+  return (
+    <div className="apps" data-both={several(view) || undefined} style={{ '--limits': limits } as CSSProperties}>
+      {followed(view).map((tool) => <AppCard key={tool} view={view} tool={tool} />)}
     </div>
   );
 }
@@ -98,7 +144,8 @@ function Sessions({ view, paint, open }: { view: LiveView; paint: Paint; open: (
       <section className="card">
         <h2>会话</h2>
         <p className="noMatches">
-          近 30 分钟没有调用。{view.tools.map((tool) => toolNames[tool]).join(' 或 ')} 开始工作后会自动出现在这里。
+          近 30 分钟没有调用。{followed(view).map((tool) => toolNames[tool]).join(' 或 ')}
+          {' '}开始工作后会自动出现在这里。
         </p>
       </section>
     );
@@ -120,7 +167,7 @@ function Sessions({ view, paint, open }: { view: LiveView; paint: Paint; open: (
             <tr>
               <th colSpan={4} scope="rowgroup">
                 <button title={path(task.project ?? '未知') + ' · 查看会话详情'} onClick={() => open(task)}>
-                  <Icon id="folder-fill" />
+                  {several(view) ? <Mark tool={task.tool} /> : <Icon id="folder-fill" />}
                   <b>{leaf(task.project)}</b>
                   <small>
                     {[several(view) && toolNames[task.tool], label(task, view.now), path(task.project ?? '')]
@@ -134,7 +181,7 @@ function Sessions({ view, paint, open }: { view: LiveView; paint: Paint; open: (
             {task.models.map((m, i) => (
               <tr key={i && JSON.stringify([m.model, m.reasoning_effort])}>
                 <th scope="row" title={m.model ?? undefined}>
-                  <i style={{ background: paint(m.model) }} />
+                  <i style={{ background: paint({ tool: task.tool, model: m.model }) }} />
                   {m.model ?? '未知模型'}
                   <small>
                     {[
@@ -163,32 +210,6 @@ function Sessions({ view, paint, open }: { view: LiveView; paint: Paint; open: (
   );
 }
 
-/** What is left of the subscription, as far as the logs know. */
-function Limits({ quota, now }: { quota: Quota; now: string }) {
-  return (
-    <section className="card limits" data-stale={quota.stale || undefined}>
-      <div className="between">
-        <h2>订阅额度</h2>
-        <span className="seen">
-          来自 Codex 日志 · <span>{quota.stale && '可能过时，'}更新于 {moment(quota.seen, now)}</span>
-        </span>
-      </div>
-      {quota.windows.map(({ minutes, left, resets }) => (
-        <div className="limit" key={minutes} data-level={left == null ? 'gone' : level(left)}>
-          <span>{windowName(minutes)}</span>
-          <b>{left == null ? '—' : <><small>剩余</small> {percentLeft(left)}</>}</b>
-          <span className="meter" aria-hidden><i style={{ width: (left ?? 0) + '%' }} /></span>
-          <span className="reset">
-            {left == null
-              ? `已于 ${moment(resets, now)} 重置，下次调用后更新`
-              : `${moment(resets, now)} 重置 · 还有 ${until(resets, now)}`}
-          </span>
-        </div>
-      ))}
-    </section>
-  );
-}
-
 /** Round steps that cover `peak` with at most four lines above zero. */
 function ticks(peak: number) {
   const size = 10 ** Math.floor(Math.log10(peak / 4));
@@ -197,15 +218,15 @@ function ticks(peak: number) {
 }
 
 function Minutes({ view, colors, paint }: { view: LiveView; colors: Colors; paint: Paint }) {
-  const place = (model: string | null) => (colors.indexOf(model) + 5) % 5;
+  const layer = (of: Model) => 3 * tools.indexOf(of.tool) + place(colors, of);
   // Stacked by color, so that a model stays in its layer.
-  const series = [...view.chart].sort((a, b) => place(a.model) - place(b.model));
-  const others = series.filter((s) => !colors.includes(s.model)).length;
+  const series = [...view.chart].sort((a, b) => layer(a) - layer(b));
+  const legend = [0, 1, 2, 3, 4, 5].map((n) => series.filter((s) => layer(s) === n)).filter((s) => s.length);
   const last = Math.floor(Date.parse(view.now) / 60000);
   const count = series[0]?.minutes.length ?? 0;
   const columns = Array.from({ length: count }, (_, i) => {
     const minute = last - count + 1 + i;
-    const parts = series.map((s) => ({ model: s.model, value: s.minutes[i] })).filter((p) => p.value);
+    const parts = series.map(({ tool, model, minutes }) => ({ tool, model, value: minutes[i] })).filter((p) => p.value);
     return {
       minute,
       time: new Date(minute * 60000).toTimeString().slice(0, 5),
@@ -220,10 +241,13 @@ function Minutes({ view, colors, paint }: { view: LiveView; colors: Colors; pain
       <div className="between">
         <h2>近 30 分钟每分钟用量</h2>
         <div className="legend">
-          {series.filter((s) => colors.includes(s.model)).map((s) => (
-            <span key={s.model}><i style={{ background: paint(s.model) }} />{s.model ?? '未知模型'}</span>
+          {legend.map(([first, ...more]) => (
+            <span key={layer(first)}>
+              <i style={{ background: paint(first) }} />
+              {!more.length ? first.model ?? '未知模型'
+                : `${several(view) ? shortNames[first.tool] + ' ' : ''}其余 ${more.length + 1} 个模型`}
+            </span>
           ))}
-          {others > 0 && <span><i style={{ background: 'var(--live-4)' }} />其余 {others} 个模型</span>}
         </div>
       </div>
       {!count ? <p className="noMatches">近 30 分钟没有调用</p> : (
@@ -238,15 +262,15 @@ function Minutes({ view, colors, paint }: { view: LiveView; colors: Colors; pain
                 aria-label={`${time} 用量 ${num(total)}` + parts.map((p) => `，${p.model ?? '未知模型'} ${num(p.value)}`).join('')}
               >
                 {parts.map((p) => (
-                  <span key={p.model} style={{ height: height(p.value), background: paint(p.model) }} />
+                  <span key={p.tool + p.model} style={{ height: height(p.value), background: paint(p) }} />
                 ))}
                 {minute % 5 === 0 && <time>{time}</time>}
                 {total > 0 && (
                   <div className="tip" data-side={i < count / 2 ? 'right' : 'left'}>
                     <b>{num(total)}</b> {time}
                     {parts.map((p) => (
-                      <div key={p.model}>
-                        <i style={{ background: paint(p.model) }} /><b>{num(p.value)}</b> {p.model ?? '未知模型'}
+                      <div key={p.tool + p.model}>
+                        <i style={{ background: paint(p) }} /><b>{num(p.value)}</b> {p.model ?? '未知模型'}
                       </div>
                     ))}
                   </div>
@@ -271,11 +295,11 @@ function Calls({ view, paint }: { view: LiveView; paint: Paint }) {
           </tr>
         </thead>
         <tbody>
-          {view.calls.map(({ time, project, model, usage }) => (
-            <tr key={[time, project, model, tokens(usage)].join()}>
+          {view.calls.map(({ tool, time, project, model, usage }) => (
+            <tr key={[tool, time, project, model, tokens(usage)].join()}>
               <td>{time.slice(11, 19)}</td>
-              <td title={path(project ?? '未知')}>{leaf(project)}</td>
-              <td title={model ?? undefined}><i style={{ background: paint(model) }} />{model ?? '未知模型'}</td>
+              <td title={path(project ?? '未知')}>{several(view) && <Mark tool={tool} />}{leaf(project)}</td>
+              <td title={model ?? undefined}><i style={{ background: paint({ tool, model }) }} />{model ?? '未知模型'}</td>
               <td>{num(usage.input_tokens)}</td>
               <td>{num(usage.cached_input_tokens)}</td>
               <td>{num(usage.output_tokens)}</td>
@@ -293,7 +317,7 @@ export function LivePage({ live: { view, colors, error }, busy, connect, open }:
   connect: (action: 'auto' | 'choose') => void;
   open: (task: Task) => void;
 }) {
-  const paint: Paint = (model) => `var(--live-${(colors.indexOf(model) + 5) % 5})`;
+  const paint: Paint = (of) => `var(--${of.tool}-${place(colors, of)})`;
   return (
     <div className="live">
       {error && <div className="banner warning" role="alert">暂时读不到日志，正在重试。{error}</div>}
@@ -307,8 +331,7 @@ export function LivePage({ live: { view, colors, error }, busy, connect, open }:
       )}
       {view && (
         <>
-          {!!view.quota?.windows.length && <Limits quota={view.quota} now={view.now} />}
-          <Tiles view={view} />
+          <Apps view={view} />
           <Sessions view={view} paint={paint} open={open} />
           <Minutes view={view} colors={colors} paint={paint} />
           {view.calls.length > 0 && <Calls view={view} paint={paint} />}
@@ -321,7 +344,7 @@ export function LivePage({ live: { view, colors, error }, busy, connect, open }:
         <section className="card empty">
           <Icon id="tray" />
           <h2>尚未加载日志</h2>
-          <p>自动查找本机的 Codex 和 Claude Code 会话，或选择存放 JSONL 日志的文件夹。</p>
+          <p>自动查找本机的 Claude Code 和 Codex 会话，或选择存放 JSONL 日志的文件夹。</p>
           <div className="emptyActions">
             <button className="primary" onClick={() => connect('auto')}>自动识别</button>
             <button className="link" onClick={() => connect('choose')}><Icon id="folder" />选择日志目录</button>

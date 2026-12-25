@@ -44,7 +44,7 @@ pub const NAME: &str = "island";
 /// Size of the window in CSS pixels, as in Island.tsx. Wide enough to open the
 /// card of a strip in a corner of the screen.
 const WIDTH: f64 = 800.;
-const HEIGHT: f64 = 460.;
+const HEIGHT: f64 = 480.;
 /// Height of the closed strip, as in island.css.
 const STRIP: f64 = 30.;
 
@@ -474,9 +474,12 @@ pub async fn island_drag(
         // Windows reports the buttons themselves, also when they are swapped.
         let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
         let button = if swapped { VK_RBUTTON } else { VK_LBUTTON };
+        // Nobody drags what is not on the screen. The checks press it there,
+        // and meanwhile the real button can be down for something else.
+        let seen = window.is_visible().unwrap_or(true);
         let grip = cursor();
         let (mut spot, mut moved, mut top) = (from, false, None);
-        while unsafe { GetAsyncKeyState(i32::from(button.0)) } < 0 {
+        while seen && unsafe { GetAsyncKeyState(i32::from(button.0)) } < 0 {
             let p = cursor();
             let (dx, dy) = (p.x - grip.x, p.y - grip.y);
             moved |= dx.abs().max(dy.abs()) > screen.px(4.);
@@ -610,7 +613,7 @@ mod tests {
 
     #[test]
     fn the_card_opens_upwards_from_the_lower_half() {
-        for (scale, height, strip) in [(1., 460, 30), (1.25, 575, 38), (1.5, 690, 45)] {
+        for (scale, height, strip) in [(1., 480, 30), (1.25, 600, 38), (1.5, 720, 45)] {
             let main = screen(0, 0, 2560, 1600, scale);
             let half = main.px(WIDTH) / 2;
             let high = spot(700, 90);

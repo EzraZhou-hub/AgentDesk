@@ -6,7 +6,7 @@ import './style.css';
 import { type SetStateAction, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Channel, invoke } from '@tauri-apps/api/core';
-import { Icon, Models, Spark, Trend } from './Charts';
+import { Icon, Mark, Models, Spark, Trend } from './Charts';
 import { Events, Evidence, Files, Modal, SessionDetails } from './Details';
 import { LivePage, useLive } from './Live';
 import { keyOf } from './sessions';
@@ -25,12 +25,15 @@ import {
   type Totals,
   date,
   dates,
+  inOrder,
   labels,
   leaf,
   modelEfforts,
   num,
   selector,
+  shortNames,
   toolNames,
+  tools,
 } from './model';
 
 const names = { live: '实时监测', overview: '用量概览', events: '事件明细', files: '数据源' };
@@ -83,6 +86,34 @@ function Summary({ data, days, open }: { data: Result; days: string[]; open: () 
         </button>
       ))}
     </div>
+  );
+}
+
+/** What each tool has of the totals. A click leaves only that one. */
+function Split({ report, look }: { report: Report; look: (tool: Tool) => void }) {
+  const parts = tools.map((tool) => {
+    const usage = report.tools.find((group) => group.name === tool)?.usage;
+    const { total, input, output } = usage ?? { total: 0, input: 0, output: 0 };
+    return { tool, total, input, output, share: (100 * total) / report.confirmed.total };
+  });
+  return (
+    <section className="card split" aria-label="两个应用各自的用量">
+      <div className="splitBar" aria-hidden="true">
+        {parts.map(({ tool, share }) => (
+          <i key={tool} style={{ width: share + '%', background: `var(--${tool}-0)` }} />
+        ))}
+      </div>
+      {parts.map(({ tool, total, input, output, share }) => (
+        <button key={tool} title={'只看 ' + toolNames[tool]} onClick={() => look(tool)}>
+          <Mark tool={tool} />
+          <span><b>{toolNames[tool]}</b> <small>{share.toFixed(1)}%</small></span>
+          <span>
+            <strong>{num(total)}</strong> <small>输入 {num(input)}</small> <small>输出 {num(output)}</small>
+          </span>
+          <Icon id="chevron-right" />
+        </button>
+      ))}
+    </section>
   );
 }
 
@@ -168,7 +199,7 @@ function Ranking({ report, both, pick }: {
           >
             <span className="rankName">
               <small>{String(i + 1).padStart(2, '0')}</small>
-              <Icon id={icons[dimension]} />
+              {dimension === 'tool' ? <Mark tool={g.name as Tool} /> : <Icon id={icons[dimension]} />}
               <span>
                 {dimension === 'project' ? leaf(g.name) : title}
                 {dimension === 'model' && <small>{modelEfforts(g)}</small>}
@@ -236,7 +267,7 @@ function App() {
   const live = useLive();
   const days = useMemo(() => dates(end, range), [end, range]);
   const r = data?.report;
-  const sources = data?.connected ?? [];
+  const sources = inOrder(data?.connected ?? []);
   const both = sources.length > 1;
   const source = !r ? '正在加载…' : !sources.length ? '未连接日志'
     : both ? sources.map((s) => toolNames[s.tool]).join('、') : sourceName(sources[0]);
@@ -428,10 +459,18 @@ function App() {
           <small>当前数据源</small>
           <button className="sourceInfo" onClick={() => nav('files')} title={source + ' · 查看数据源'} aria-label="查看数据源">
             <Icon id="tray" />
-            <span>
-              {both ? sources.length + ' 个来源' : source}
-              {sources.length > 0 && <small>{num(sources.reduce((n, s) => n + s.files, 0))} 份日志文件</small>}
-            </span>
+            {both ? (
+              <span className="sourceList">
+                {sources.map(({ tool, files }) => (
+                  <span key={tool}><Mark tool={tool} />{shortNames[tool]} <small>{num(files)} 份</small></span>
+                ))}
+              </span>
+            ) : (
+              <span>
+                {source}
+                {sources.length > 0 && <small>{num(sources[0].files)} 份日志文件</small>}
+              </span>
+            )}
             <Icon id="chevron-right" />
           </button>
           <button
@@ -597,6 +636,7 @@ function App() {
                   <Summary data={data} days={filters.day ? [filters.day] : days}
                     open={() => nav('events', 'included')} />
                 )}
+                {r.confirmed.total > 0 && both && !tool && <Split report={r} look={look} />}
                 {sources.length > 0 && (
                   <div className="notice">
                     <button onClick={() => nav('events', 'included')}>
@@ -620,6 +660,8 @@ function App() {
                       <Trend
                         days={days}
                         trend={data.trend}
+                        both={both}
+                        tool={tool}
                         selected={filters.day}
                         dark={dark}
                         choose={(d) => filter({ ...filters, day: filters.day === d ? undefined : d })}
@@ -627,6 +669,7 @@ function App() {
                       <Models
                         models={r.models}
                         total={r.confirmed.total}
+                        both={both}
                         onPick={(n) => pick('model', n)}
                       />
                     </div>
@@ -636,7 +679,7 @@ function App() {
                   <section className="card empty" data-total={r.confirmed.total}>
                     <Icon id="tray" />
                     <h2>{!sources.length ? '尚未加载日志' : data.files ? '当前范围没有可确认的用量' : '目录中没有 JSONL 文件'}</h2>
-                    <p>{!sources.length ? '自动查找本机的 Codex 和 Claude Code 会话，或选择存放 JSONL 日志的文件夹。'
+                    <p>{!sources.length ? '自动查找本机的 Claude Code 和 Codex 会话，或选择存放 JSONL 日志的文件夹。'
                       : data.files ? '试试更改统计周期或筛选条件。' : '请选择包含会话日志的文件夹。'}</p>
                     <div className="emptyActions">
                       {!sources.length && (
@@ -670,7 +713,7 @@ function App() {
             )}
             {section === 'files' && (
               <>
-                <Sources connected={sources} data={data.data} busy={busy} update={update}
+                <Sources connected={sources} quotas={live.view?.quotas} data={data.data} busy={busy} update={update}
                   clear={() => setConfirm(true)} autoStart={autoStart}
                   setAutoStart={(on) => {
                     localStorage.codexAutoStart = on ? 'on' : 'off';

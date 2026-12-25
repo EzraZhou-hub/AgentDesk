@@ -19,7 +19,7 @@ pub fn pick() -> Result<Option<PathBuf>, String> {
             let _apartment = Apartment;
             let dialog: IFileOpenDialog =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-            dialog.SetTitle(w!("选择 Codex 或 Claude Code 的日志目录"))?;
+            dialog.SetTitle(w!("选择 Claude Code 或 Codex 的日志目录"))?;
             dialog.SetOptions(
                 dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT,
             )?;

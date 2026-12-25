@@ -1,4 +1,7 @@
-use agentdesk_ledger::live::{Client, Failure, Live, Session, State, current, stamp, summarize};
+use agentdesk_ledger::{
+    live::{Client, Failure, Live, Session, State, current, stamp, summarize},
+    quota::Age,
+};
 use chrono::{DateTime, Local, TimeDelta, TimeZone};
 use serde_json::{Value, json};
 
@@ -597,6 +600,40 @@ fn damaged_rows_and_odd_values_are_ignored() {
     assert_eq!(live.tasks[0].state, State::Running);
     assert_eq!(stamp(b"not json"), None);
     assert_eq!(stamp(&event(t, json!({}))), Some(t));
+}
+
+#[test]
+fn only_calls_of_the_subscription_leave_its_quota_behind() {
+    let t = at(15, 10, 0);
+    let resets = t.timestamp() + 86400;
+    let week = json!({"window_minutes": 10080, "used_percent": 40, "resets_at": resets});
+    let known = json!({"limit_id": "codex", "primary": week, "secondary": null});
+    // Codex names other limits once the windows are used up.
+    let credits = json!({"limit_id": "premium", "primary": null, "secondary": null});
+    let count = |s: &mut Session, minute: i64, total: u64, limits: &Value| {
+        let counts = json!({"total_token_usage": usage(total), "last_token_usage": usage(10)});
+        let info = if total > 0 { counts } else { Value::Null };
+        let row = json!({"type": "token_count", "info": info, "rate_limits": limits});
+        s.apply(&event(after(t, 60 * minute), row));
+    };
+    // One session says at ten what is left, and another one goes on after that.
+    let age = |provider: &str, total: u64, limits: &Value| {
+        let mut one = header(json!({"model_provider": "openai"}));
+        count(&mut one, 0, 100, &known);
+        let mut other = header(json!({"model_provider": provider}));
+        count(&mut other, -1, 100, &Value::Null);
+        count(&mut other, 1, total, limits);
+        let mut quota = one.take_quota();
+        quota.merge(other.take_quota());
+        quota.view(after(t, 3600)).unwrap().age
+    };
+    assert_eq!(age("openai", 110, &credits), Age::Behind);
+    assert_eq!(age("openai", 110, &Value::Null), Age::Behind);
+    assert_eq!(age("openai", 110, &known), Age::Unused, "it says it, too");
+    assert_eq!(age("custom", 110, &credits), Age::Unused);
+    // The same counts again, or none at all, are no call.
+    assert_eq!(age("openai", 100, &credits), Age::Unused);
+    assert_eq!(age("openai", 0, &credits), Age::Unused);
 }
 
 #[test]

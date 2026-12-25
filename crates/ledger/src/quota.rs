@@ -1,9 +1,12 @@
-//! Subscription quota as Codex records it beside each call's token counts.
-//! Logs only know what the latest calls were told, so every value has its age.
+//! Subscription quota, as far as this computer knows it, so every value has its
+//! age. Codex records it beside each call's token counts.
+pub mod claude;
+
+use crate::Tool;
 use chrono::{DateTime, Local, TimeDelta};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
 
 type Time = DateTime<Local>;
 
@@ -11,8 +14,8 @@ type Time = DateTime<Local>;
 pub(crate) const SAME_WINDOW: i64 = 120;
 /// Parallel sessions can write older values. Within this, the highest wins.
 const AGREE: TimeDelta = TimeDelta::minutes(10);
-/// The official CLI calls a reading this old stale.
-const STALE: TimeDelta = TimeDelta::minutes(15);
+/// The official CLI stops trusting a reading after this many seconds.
+const OLD: i64 = 15 * 60;
 
 /// What one row says about the subscription.
 #[derive(Debug, PartialEq)]
@@ -64,6 +67,8 @@ pub struct Quota {
     /// Time and window lengths of the newest reading. A plan without a
     /// five hour limit names no such window, so it is not listed.
     named: Option<(Time, Vec<u64>)>,
+    /// The newest call that came without a reading.
+    missed: Option<Time>,
     windows: BTreeMap<u64, Window>,
 }
 
@@ -72,16 +77,46 @@ pub struct Left {
     pub minutes: u64,
     /// Percent left. Unknown once the window has reset.
     pub left: Option<f64>,
-    pub resets: Time,
+    pub resets: Option<Time>,
+    /// Nobody wrote the reset down. It was worked out and can be a bit off.
+    pub estimated: bool,
+}
+
+/// How well the newest reading still fits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Age {
+    Fresh,
+    /// It is old, but nothing was used on this computer since.
+    Unused,
+    /// Something was used since. A reset can also have restored the balance.
+    Behind,
+}
+
+impl Age {
+    /// Goes by when it was written, the latest use that is known, and how long
+    /// it is as good as new. All of them are in seconds.
+    fn new(seen: i64, used: Option<i64>, now: i64, old: i64) -> Self {
+        if now - seen <= old {
+            Self::Fresh
+        } else if used.is_some_and(|used| used > seen) {
+            Self::Behind
+        } else {
+            Self::Unused
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
 pub struct Shown {
+    pub tool: Tool,
     /// When the newest reading was written.
     pub seen: Time,
-    pub stale: bool,
+    pub age: Age,
     /// Shortest first.
     pub windows: Vec<Left>,
+    /// Where it comes from, if that is not a log.
+    pub file: Option<PathBuf>,
 }
 
 impl Quota {
@@ -90,6 +125,11 @@ impl Quota {
             self.put(minutes, resets, reading.at, used);
         }
         self.name(reading.at, reading.names.clone());
+    }
+
+    /// The subscription was used, but the log does not say what is left.
+    pub fn miss(&mut self, at: Time) {
+        self.missed = self.missed.max(Some(at));
     }
 
     pub fn merge(&mut self, other: Quota) {
@@ -101,6 +141,7 @@ impl Quota {
         if let Some((at, names)) = other.named {
             self.name(at, names);
         }
+        self.missed = self.missed.max(other.missed);
     }
 
     fn name(&mut self, at: Time, names: Vec<u64>) {
@@ -143,14 +184,22 @@ impl Quota {
                     minutes: *minutes,
                     left: (window.resets > now.timestamp())
                         .then(|| (100.0 - used).clamp(0.0, 100.0)),
-                    resets: DateTime::from_timestamp(window.resets, 0)?.with_timezone(&Local),
+                    resets: Some(DateTime::from_timestamp(window.resets, 0)?.with_timezone(&Local)),
+                    estimated: false,
                 })
             })
             .collect();
         Some(Shown {
+            tool: Tool::Codex,
             seen: *seen,
-            stale: now - *seen > STALE,
+            age: Age::new(
+                seen.timestamp(),
+                self.missed.map(|at| at.timestamp()),
+                now.timestamp(),
+                OLD,
+            ),
             windows,
+            file: None,
         })
     }
 }
@@ -228,16 +277,14 @@ mod tests {
     }
 
     #[test]
-    fn a_passed_reset_is_unknown_and_old_readings_are_stale() {
+    fn a_passed_reset_is_unknown() {
         let mut quota = Quota::default();
         let row = limits(
             Some((25.0, at(10).timestamp())),
             Some((46.0, at(0).timestamp() + 86400)),
         );
         quota.add(&reading(&row, at(0)).unwrap());
-        assert!(!quota.view(at(9)).unwrap().stale);
         assert_eq!(left(&quota, at(30)), [(300, None), (10080, Some(54.0))]);
-        assert!(quota.view(at(30)).unwrap().stale);
         // Merging keeps the same answer.
         let mut whole = Quota::default();
         whole.merge(quota);
@@ -245,6 +292,33 @@ mod tests {
             left(&whole, at(9)),
             [(300, Some(75.0)), (10080, Some(54.0))]
         );
+    }
+
+    #[test]
+    fn an_old_reading_fits_until_something_is_used() {
+        let week = limits(None, Some((46.0, at(0).timestamp() + 86400)));
+        let read = |minute| reading(&week, at(minute)).unwrap();
+        let age = |quota: &Quota, minute| quota.view(at(minute)).unwrap().age;
+        let mut quota = Quota::default();
+        quota.add(&read(0));
+        assert_eq!(age(&quota, 15), Age::Fresh);
+        assert_eq!(age(&quota, 16), Age::Unused);
+        quota.miss(at(5));
+        assert_eq!(age(&quota, 15), Age::Fresh);
+        assert_eq!(age(&quota, 16), Age::Behind);
+        // It does not matter which log knows, or which one is read first.
+        let mut whole = Quota::default();
+        whole.miss(at(3));
+        whole.merge(quota);
+        whole.merge(Quota::default());
+        assert_eq!(age(&whole, 16), Age::Behind);
+        // The next reading has it in it.
+        whole.add(&read(6));
+        assert_eq!(age(&whole, 30), Age::Unused);
+        // Without any reading there is nothing to show.
+        let mut none = Quota::default();
+        none.miss(at(5));
+        assert!(none.view(at(16)).is_none());
     }
 
     #[test]

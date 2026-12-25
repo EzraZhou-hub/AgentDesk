@@ -34,6 +34,8 @@ home = profile / "mock codex"
 settings["CODEX_HOME"] = str(home)
 claude_home = profile / "mock claude"
 settings["CLAUDE_CONFIG_DIR"] = str(claude_home)
+claude_app = profile / "mock claude app"
+settings["AGENTDESK_CLAUDE_APP"] = str(claude_app)
 data = profile / "app"
 data.mkdir()
 sessions = home / "sessions"
@@ -139,7 +141,8 @@ class Claude:
     def fail(self, error, resets):
         self.row("assistant", [{"type": "text", "text": "API Error"}],
                  {"id": "x", "model": "<synthetic>", "stop_reason": "stop_sequence", "usage": {}},
-                 isApiErrorMessage=True, error=error, quotaLimits={"resetsAt": resets})
+                 isApiErrorMessage=True, error=error,
+                 quotaLimits={"resetsAt": resets, "rateLimitType": "five_hour"})
     def quit(self):
         self.process.kill()
         self.process.wait()
@@ -152,6 +155,15 @@ def write_claude():
         copy = projects / file.relative_to(source)
         copy.parent.mkdir(parents=True, exist_ok=True)
         copy.write_text(file.read_text(encoding="utf8").replace("2026-12-15", yesterday), encoding="utf8")
+
+def write_plan(*samples, version=2):
+    """What Claude's desktop app notes: how many minutes ago, then the percent used of five hours and of the week."""
+    now = time.time()
+    rows = [{"t": int((now - ago * 60) * 1000), "org": "synthetic", "u": {"fh": five, "sd": week}}
+            for ago, five, week in samples]
+    claude_app.mkdir(exist_ok=True)
+    text = json.dumps({"version": version, "samples": rows})
+    (claude_app / "plan-usage-history.json").write_text(text, encoding="utf8")
 
 def write_week():
     sessions.mkdir(parents=True, exist_ok=True)
@@ -248,29 +260,43 @@ try:
             went.append(where)
             soon(lambda: len(jumps()) >= len(went))
             assert jumps() == went, (jumps(), went)
-        def picture(name, of=page):
+        def picture(name, of=page, pause=400):
             if "--screenshots" in sys.argv:
-                of.wait_for_timeout(400)
+                of.wait_for_timeout(pause)
                 of.screenshot(path=shots/f"{name}.png")
         def hover(island, on):
-            island.mouse.move(400, 10 if on else 459)
+            island.mouse.move(400, 10 if on else island.evaluate("innerHeight") - 1)
             island.locator("#island.open").wait_for(state="attached" if on else "detached")
         def looks(check, name, widths=(1280, 770)):
             """Nothing sticks out in either theme."""
-            for width in widths:
-                page.set_viewport_size({"width": width, "height": 700})
-                for theme in ("dark", "light"):
-                    if page.get_attribute("html", "data-fd-theme") != theme:
-                        click(".sideBottom button")
-                    page.wait_for_timeout(380)
+            for theme in ("dark", "light"):
+                if page.get_attribute("html", "data-fd-theme") != theme:
+                    click(".sideBottom button")
+                page.wait_for_timeout(380)
+                for width in widths:
+                    page.set_viewport_size({"width": width, "height": 700})
+                    page.wait_for_timeout(120)
                     check(width)
                     if audit:
                         print(page.evaluate(Path(audit).read_text(encoding="utf8"))["summary"])
-                    picture(f"{name}-{theme}-{width}")
+                    picture(f"{name}-{theme}-{width}", pause=0)
         def fits(sel):
             def check(width):
                 assert page.locator(sel).evaluate("el=>el.scrollWidth<=el.clientWidth"), (sel, width)
             return check
+        def when(t, brief=False):
+            """A time the way the app writes it. The island has no room for a date."""
+            at = datetime.fromtimestamp(t)
+            day = f"周{'一二三四五六日'[at.weekday()]}" if brief else f"{at.month} 月 {at.day} 日"
+            return f"{at:%H:%M}" if at.date() == date.today() else f"{day} {at:%H:%M}"
+        def remains(tool, *rows):
+            """One row for each window: its name, what is left, its color and what follows."""
+            card = page.locator(f'.app[data-tool="{tool}"]')
+            for name, rest, level, reset in rows:
+                row = card.locator(f'.limit[data-level="{level}"]', has=page.get_by_text(name, exact=True))
+                text = ("" if rest == "—" else "上次剩余 " if level == "old" else "剩余 ") + rest + reset
+                row.filter(has_text=re.compile(text)).wait_for(state="attached", timeout=10000)
+            assert card.locator(".limit").count() == len(rows), card.inner_text()
         def move(folder, to):
             """The app may just be reading in there."""
             for attempt in range(20):
@@ -305,8 +331,8 @@ try:
             shows("codex-auto-review")
             assert spaces.locator("tbody").count() == 1, "a reviewer belongs to the session it works for"
             assert "子会话" in row("codex-auto-review").inner_text()
-            assert "1个会话" in page.locator(".metric").first.inner_text().replace(" ", "")
-            assert "2 个模型" in page.locator(".metric").first.inner_text()
+            card = page.locator(".app").inner_text()
+            assert card.startswith("Codex\n1 个正在调用\n暂无额度数据"), card
             lost = Codex("live-lost", "gpt-lost", "low", minutes_ago=20)
             lost.start()
             shows("可能已中断 · 20 分钟没有新记录")
@@ -383,7 +409,7 @@ try:
             says = lambda text: strip.filter(has_text=re.compile(text)).wait_for(state="attached")
             opened = lambda is_open: island.locator("#island.open").wait_for(
                 state="attached" if is_open else "detached")
-            hover = lambda on: island.mouse.move(400, 10 if on else 459)
+            hover = lambda on: island.mouse.move(400, 10 if on else island.evaluate("innerHeight") - 1)
             says("^今日1.90k$")
             check_settings(island)
             main = Codex("island-main", "gpt-live", "high", minutes_ago=2)
@@ -442,48 +468,55 @@ try:
             """What is left of the subscription, as far as official logs know."""
             island = find("island.html")
             strip, card = island.locator("#strip"), island.locator("#card .quota")
-            limits = page.locator(".limits")
+            seen = page.locator(".app .seen")
             now = int(time.time())
             five, week = now + 2 * 3600 + 330, now + 3 * 86400 + 330
-            clock = lambda t: datetime.fromtimestamp(t).strftime("%H:%M")
             def says(text):
                 strip.filter(has_text=re.compile(text)).wait_for(state="attached", timeout=10000)
-            def shows(*rows):
-                """One row per window: its name, what is left, its color and its reset."""
-                for name, left, level, reset in rows:
-                    row = limits.locator(f'.limit[data-level="{level}"]', has=page.get_by_text(name, exact=True))
-                    text = ("" if left == "—" else "剩余 ") + left + ".*" + reset
-                    row.filter(has_text=re.compile(text)).wait_for(state="attached", timeout=10000)
-                assert limits.locator(".limit").count() == len(rows), limits.inner_text()
+            shows = lambda *rows: remains("codex", *rows)
             other = Codex("quota-other", "gpt-other", "low", provider="custom")
             other.start()
             other.call(10, (300, 99, five))
             page.locator(".sessions").get_by_text("gpt-other").wait_for(state="attached")
             says(r"^Live10 ?00:\d\d$")
-            assert not limits.count() and not card.count(), "a third party's quota is not the subscription's"
+            assert "暂无额度数据" in page.locator(".app").inner_text(), "a third party's quota is not the subscription's"
+            assert not page.locator(".limit").count() and not card.count()
 
             old = Codex("quota-old", "gpt-old", "low", minutes_ago=20)
             old.call(10, (300, 10, five), (10080, 40, week))
-            shows(("5 小时", "90%", "ok", clock(five)), ("7 天", "60%", "ok", clock(week)))
-            assert re.search(r"来自 Codex 日志 · 可能过时，更新于 \d\d:\d\d$", limits.locator(".between").inner_text())
+            shows(("5 小时", "90%", "ok", when(five)), ("7 天", "60%", "ok", when(week)))
+            # Nothing of the subscription was used since, so the number still fits.
+            tone = lambda: seen.evaluate("el=>getComputedStyle(el).color")
+            dim = lambda: strip.locator(".gauge").evaluate("el=>getComputedStyle(el).opacity") != "1"
+            assert re.fullmatch(r"额度更新于 \d\d:\d\d，之后本机没有新的调用", seen.inner_text()), seen.inner_text()
             says("额度 60%$")
-            assert "可能过时" in card.text_content()
-            picture("quota-stale")
+            calm = tone()
+            assert re.search(r"更新于 \d\d:\d\d$", card.text_content()) and not dim(), card.text_content()
+            picture("quota-unused")
+            # This call was, and does not say what is left.
+            old.ago = 18
+            old.call(10)
+            seen.filter(has_text="之后又用过").wait_for(state="attached")
+            assert re.fullmatch(r"额度更新于 \d\d:\d\d，之后又用过", seen.inner_text()), seen.inner_text()
+            card.filter(has_text=re.compile(r"更新于 \d\d:\d\d，之后又用过$")).wait_for(state="attached")
+            assert tone() != calm and dim()
+            picture("quota-behind")
 
             main = Codex("quota-main", "gpt-live", "high")
             main.start()
             main.call(100, (300, 25, five), (10080, 46, week))
-            shows(("5 小时", "75%", "ok", "还有 2 小时 5 分"), ("7 天", "54%", "ok", "还有 3 天"))
-            assert re.search(r"来自 Codex 日志 · 更新于 \d\d:\d\d$", limits.locator(".between").inner_text())
+            shows(("5 小时", "75%", "ok", ".* 重置 · 还有 2 小时 5 分$"), ("7 天", "54%", "ok", ".* 重置 · 还有 3 天$"))
+            assert re.fullmatch(r"额度更新于 \d\d:\d\d · 来自 Codex 日志", seen.inner_text()), seen.inner_text()
             says("额度 54%$")
-            assert "可能过时" not in card.text_content()
-            assert re.fullmatch(f"5 小时额度剩 75%.*{clock(five)}", card.locator(".limit").first.text_content())
+            assert "更新于" not in card.text_content() and tone() == calm and not dim(), card.text_content()
+            assert [row.text_content() for row in card.locator(".limit").all()] == [
+                f"5 小时额度剩 75%{when(five, brief=True)}", f"7 天额度剩 54%{when(week, brief=True)}"], card.text_content()
             picture("quota-normal")
 
             # The color goes by the number on the screen: 20.4 percent left reads 20%.
             main.call(100, (300, 79.6, five), (10080, 47, week))
-            says(f"^5 小时额度只剩20%.*{clock(five)} 重置$")
-            shows(("5 小时", "20%", "low", clock(five)), ("7 天", "53%", "ok", clock(week)))
+            says(f"^5 小时额度只剩20%{when(five, brief=True)} 重置$")
+            shows(("5 小时", "20%", "low", when(five)), ("7 天", "53%", "ok", when(week)))
             picture("quota-low")
             # Known since before the page came up, so it is not news.
             island.reload()
@@ -496,24 +529,24 @@ try:
             # Both get worse at once. The one that runs out first is worth the words.
             main.call(100, (300, 97, five), (10080, 88, week))
             says("^5 小时额度只剩3%")
-            shows(("5 小时", "3%", "out", clock(five)), ("7 天", "12%", "low", clock(week)))
+            shows(("5 小时", "3%", "out", when(five)), ("7 天", "12%", "low", when(week)))
             picture("quota-out")
 
             # Pro has no five hour window.
             main.call(100, (10080, 89, week))
-            shows(("7 天", "11%", "low", clock(week)))
+            shows(("7 天", "11%", "low", when(week)))
             says("额度 11%$")
             assert card.locator(".limit").count() == 1
             picture("quota-weekly")
 
             soon = int(time.time()) + 6
             main.call(100, (300, 50, soon), (10080, 89, week))
-            shows(("5 小时", "50%", "ok", clock(soon)), ("7 天", "11%", "low", clock(week)))
-            shows(("5 小时", "—", "gone", f"已于 {clock(soon)} 重置"), ("7 天", "11%", "low", clock(week)))
+            shows(("5 小时", "50%", "ok", when(soon)), ("7 天", "11%", "low", when(week)))
+            shows(("5 小时", "—", "gone", f"已于 {when(soon)} 重置，下次调用后更新$"), ("7 天", "11%", "low", when(week)))
             says("额度 11%$")
             assert card.locator(".limit").first.text_content() == "5 小时额度已重置待更新"
             picture("quota-reset")
-            looks(fits(".limits"), "quota")
+            looks(fits(".app"), "quota")
             assert not errors, errors
             print("quota-ok")
 
@@ -530,7 +563,7 @@ try:
                 box = part.bounding_box()
                 island.mouse.click(box["x"] + 40, box["y"] + box["height"] / 2)
             rows = page.locator(".sessions tbody")
-            tile = page.locator(".metric").first
+            doing = page.locator(".app .state")
             row = lambda session: rows.filter(has_text=session.model)
             def shows(session, text):
                 row(session).filter(has_text=re.compile(text)).wait_for(state="attached", timeout=10000)
@@ -543,7 +576,7 @@ try:
             shows(main, "正在调用 02:")
             shows(other, "正在调用 00:")
             assert rows.count() == 2, "two sessions of one project"
-            assert "2个会话" in tile.inner_text().replace(" ", "")
+            expect(doing).to_have_text("2 个正在调用")
             assert f"{main.opened} 开始" in row(main).inner_text()
 
             # Each change belongs to one of them and is told once.
@@ -551,7 +584,7 @@ try:
             shows(main, "等你回答 00:0")
             shows(other, "正在调用 00:")
             assert main.model in rows.first.inner_text(), "what needs the user comes first"
-            assert "1 个等你处理" in tile.inner_text()
+            expect(doing).to_have_text("1 个等你处理 · 1 个正在调用")
             hears(("live-main", ["Live · 等你回答", f"Codex · {main.opened} 开始的会话"]))
             says(r"^Live等你回答 00:\d\d$")
             picture("island-asking", island)
@@ -701,7 +734,7 @@ try:
             process.wait(8)
 
         def check_claude():
-            """Two tools side by side: what each of them uses, and which of them a session belongs to."""
+            """Two tools side by side: what each of them has left and uses, and which of them a session belongs to."""
             island = find("island.html")
             strip, card = island.locator("#strip"), island.locator("#card")
             rows = page.locator(".sessions tbody")
@@ -711,8 +744,60 @@ try:
                 strip.filter(has_text=re.compile(text)).wait_for(state="attached", timeout=10000)
             def shows(session, text):
                 row(session).filter(has_text=re.compile(text)).wait_for(state="attached", timeout=10000)
-            assert page.locator(".sub .connection").inner_text() == "Codex、Claude Code"
+            app = lambda tool: page.locator(f'.app[data-tool="{tool}"]')
+            wide = lambda sel: page.locator(sel).evaluate_all("els=>els.every(el=>el.scrollWidth<=el.clientWidth)")
+            def dot(part):
+                """The color of a model, and the tool that it stands for: orange for Claude, blue for Codex."""
+                color = part.locator("i").first.evaluate("el=>getComputedStyle(el).backgroundColor")
+                red, _, blue = map(int, re.findall(r"\d+", color))
+                return color, "claude" if red > blue else "codex"
+            def even(width):
+                """The two cards line up, and nothing sticks out."""
+                for part in (".app", ".app .amounts", ".app .seen"):
+                    boxes = [el.bounding_box() for el in page.locator(part).all()]
+                    for side in ("y", "height"):
+                        assert len({round(box[side]) for box in boxes}) == 1, (part, width, boxes)
+                for part in ("html", ".app", ".sessions", ".calls"):
+                    assert wide(part), (part, width)
+            assert page.locator(".sub .connection").inner_text() == "Claude Code、Codex"
+            app("codex").wait_for()
+            assert page.locator(".app h2").all_inner_texts() == ["Claude Code", "Codex"]
+            for tool in ("claude", "codex"):
+                assert re.search("没有.*调用\n暂无额度数据", app(tool).inner_text()), app(tool).inner_text()
+            assert "右键点一次它在任务栏右下角的图标（可能收在「^」里）" in app("claude").inner_text(), app("claude").inner_text()
+            says("^今日1.90k$")
+
+            # Claude's desktop app notes percentages only. A week that started over twice at the same time
+            # tells when it does so next.
             now = int(time.time())
+            def falls(at):
+                ago = (now - at) / 60
+                return [(ago + days * 1440 + m, 0, used) for days in (14, 7) for m, used in ((5, 80), (-5, 1))]
+            monday = (now // 3600 - 24) * 3600
+            # Older than all logs, so something was used since. A right click on its icon makes the app look again.
+            write_plan(*falls(monday), (72 * 60, 30, 40))
+            remains("claude", ("5 小时", "—", "gone", "已重置，等 Claude 更新$"),
+                    ("7 天", "—", "gone", f"已于约 {when(monday)} 重置，等 Claude 更新$"))
+            # Windows hides new icons behind the arrow, so the hint names it.
+            refresh = r"右键点 Claude 托盘图标刷新$"
+            behind = r"额度更新于 .*\d\d:\d\d，之后又用过\n" + refresh
+            assert re.search(behind, app("claude").inner_text()), app("claude").inner_text()
+            assert "暂无额度数据" in app("codex").inner_text()
+            looks(even, "claude-old", (1280, 1101, 1001, 901, 770))
+            # Yesterday's logs end at five past two in the morning, UTC. Nothing came after this one.
+            last = datetime.fromisoformat(f"{date.today() - timedelta(days=1)}T02:06:00+00:00").timestamp()
+            write_plan(((now - last) / 60, 30, 40))
+            unused = app("claude").locator(".seen", has_text="之后本机没有新的调用")
+            unused.wait_for(state="attached")
+            assert re.fullmatch(r"额度更新于 .*\d\d:\d\d，之后本机没有新的调用\n" + refresh, unused.inner_text()), unused.inner_text()
+            monday += 4 * 86400
+            write_plan(*falls(monday), (1, 0, 40))
+            week = ("7 天", "60%", "ok", f"约 {when(monday)} 重置")
+            remains("claude", ("5 小时", "100%", "ok", "首次发送消息后开始计时$"), week)
+            seen = app("claude").locator(".seen").inner_text()
+            assert re.fullmatch(r"额度更新于 \d\d:\d\d · 来自 Claude 桌面版\n使用重置卡后，" + refresh, seen), seen
+            says("^今日1.90k额度 Claude 60%$")
+
             codex = Codex("live-codex", "gpt-live", "high")
             codex.start()
             codex.call(100)
@@ -720,12 +805,55 @@ try:
             claude = Claude("live-claude", minutes_ago=2)
             claude.prompt()
             claude.ago = 0
+            # The five hours count from the ten minutes in which the first answer came.
+            if time.time() % 600 > 590:
+                page.wait_for_timeout(11000)
+            ends = int(time.time()) // 600 * 600 + 5 * 3600
             claude.answer(200)
             shows(codex, f"Codex · {codex.opened} 开始.*正在调用 00:")
             shows(claude, f"Claude Code · {claude.since} 开始.*正在调用 02:")
             assert "思考强度 最高" in row(claude).inner_text()
-            recent = page.locator(".metric", has_text="近 5 分钟").inner_text()
-            assert "Codex 140 · Claude Code 210" in recent, recent
+            old_week = ("7 天", "60%", "old", "等待 Claude 更新")
+            remains("claude", ("5 小时", "100%", "old", "等待 Claude 更新"), old_week)
+            says("额度 Claude 待更新 Codex 54%$")
+            remains("codex", ("5 小时", "75%", "ok", f"{when(now + 7200)} 重置"),
+                    ("7 天", "54%", "ok", f"{when(now + 3 * 86400)} 重置"))
+            for session, tool, tokens in ((claude, "claude", 210), (codex, "codex", 140)):
+                assert f"近 5 分钟\n{tokens}\n" in app(tool).inner_text(), app(tool).inner_text()
+                expect(app(tool).locator(".state")).to_have_text("1 个正在调用")
+                call = page.locator(".calls tbody tr", has_text=session.model).first
+                for part in (app(tool), row(session), call):
+                    assert part.locator(".mark").get_attribute("data-tool") == tool, part.inner_text()
+                color = dot(page.locator(".legend span", has_text=session.model))
+                assert color[1] == tool and dot(call) == color, (color, dot(call))
+
+            # Claude's quota warns like that of Codex, and says that it worked out the time.
+            write_plan(*falls(monday), (0, 40, 41))
+            week = ("7 天", "59%", "ok", f"约 {when(monday)} 重置")
+            remains("claude", ("5 小时", "60%", "ok", f"约 {when(ends)} 重置"), week)
+            write_plan(*falls(monday), (0, 82, 41))
+            says(f"^Claude 5 小时额度只剩18%约 {when(ends, brief=True)} 重置$")
+            picture("claude-low", island)
+            remains("claude", ("5 小时", "18%", "low", f"约 {when(ends)} 重置"), week)
+            remains("codex", ("5 小时", "75%", "ok", ""), ("7 天", "54%", "ok", ""))
+            hears(("quota-claude", ["Claude 5 小时额度只剩 18%", f"约 {when(ends)} 重置"]))
+            looks(even, "claude-live", (1280, 1101, 1001, 901, 770))
+            # Something was used before that answer, so it was not the first one: Claude also runs elsewhere.
+            before = (time.time() - ends) / 60 + 300
+            write_plan(*falls(monday), (before + 25, 40, 41))
+            old_week = ("7 天", "59%", "old", "等待 Claude 更新")
+            remains("claude", ("5 小时", "60%", "old", "等待 Claude 更新"), old_week)
+            assert re.search(behind, app("claude").inner_text()), app("claude").inner_text()
+            looks(even, "claude-behind", (1280, 1001, 770))
+            # What was noted for the five hours before says nothing about these.
+            write_plan(*falls(monday), (before + 310, 40, 41))
+            remains("claude", ("5 小时", "—", "gone", f"约 {when(ends)} 重置，等 Claude 更新$"), old_week)
+            # A form that it does not know tells nothing, and that is what it says.
+            write_plan((0, 82, 41), version=3)
+            app("claude").get_by_text("暂无额度数据").wait_for(state="attached")
+            remains("codex", ("5 小时", "75%", "ok", ""), ("7 天", "54%", "ok", ""))
+            write_plan(*falls(monday), (0, 40, 41))
+            remains("claude", ("5 小时", "60%", "ok", ""), week)
 
             # Claude Code says itself that it waits. Its app has no link to a session, so its window has to do.
             claude.does("waiting", "permission prompt")
@@ -737,10 +865,13 @@ try:
             hover(island, True)
             assert f"Claude · {claude.since} 开始" in card.inner_text(), card.inner_text()
             assert f"Codex · {codex.opened} 开始" in card.inner_text()
-            assert "Codex 5 小时额度" in card.inner_text()
+            limits = lambda tool: [row.text_content() for row in card.locator(f'.quota[data-tool="{tool}"] .limit').all()]
+            assert limits("claude") == [f"5 小时剩 60%约 {when(ends, brief=True)}", f"7 天剩 59%约 {when(monday, brief=True)}"], \
+                card.inner_text()
+            assert limits("codex") == [f"5 小时剩 75%{when(now + 7200, brief=True)}",
+                                       f"7 天剩 54%{when(now + 3 * 86400, brief=True)}"], card.inner_text()
             picture("claude-card", island)
             hover(island, False)
-            looks(fits(".sessions"), "claude-live")
             row(claude).locator("button").evaluate("el=>el.click()")
             for part in ("Claude Code 写明它从", "起在等你批准", "Claude 桌面版", claude.name, str(claude.path)):
                 assert part in dialog.inner_text(), (part, dialog.inner_text())
@@ -751,7 +882,7 @@ try:
             island.mouse.click(400, 10)
             goes(front="Claude")
             hover(island, False)
-            says(r"^LiveCodex140\d\d:\d\d额度 54%$")
+            says(r"^LiveCodex140\d\d:\d\d额度 Claude 59% Codex 54%$")
 
             claude.does("busy")
             shows(claude, "正在调用 02:")
@@ -762,11 +893,16 @@ try:
             claude.result()
             shows(claude, "正在调用 02:")
             hears((claude.name, None))
-            resets = now + 7200
-            clock = datetime.fromtimestamp(resets).strftime("%H:%M")
+            resets = ends - 1200
             claude.fail("usage_limit", resets)
-            shows(claude, f"刚刚失败 · 额度已用完，{clock} 重置")
-            hears((claude.name, ["Live · 本轮失败", f"Claude Code · {claude.since} 开始的会话", f"额度已用完，{clock} 重置"]))
+            shows(claude, f"刚刚失败 · 额度已用完，{when(resets)} 重置")
+            hears((claude.name, ["Live · 本轮失败", f"Claude Code · {claude.since} 开始的会话",
+                                 f"额度已用完，{when(resets)} 重置"]))
+            # Now the time comes from Claude itself.
+            write_plan(*falls(monday), (0, 100, 45))
+            week = ("7 天", "55%", "ok", f"约 {when(monday)} 重置")
+            remains("claude", ("5 小时", "0%", "out", f"{when(resets)} 重置"), week)
+            hears(("quota-claude", ["Claude 5 小时额度只剩 0%", f"{when(resets)} 重置"]))
 
             # A program that is gone cannot go on, however short the silence.
             terminal = Claude("live-terminal", "Terminal", "claude-haiku-5-5", entrypoint="cli")
@@ -792,11 +928,97 @@ try:
             shows(claude, "Claude Code · Synthetic title")
             page.keyboard.press("Escape")
 
+            # The card of the island has room for five sessions and for both quotas, however old they are.
+            first = resets - 5 * 3600
+            write_plan(*falls(monday), ((time.time() - first - 30) / 60, 100, 45))
+            crowd = [Codex(f"live-crowd-{n}", f"gpt-crowd-{n}", "low", project=f"Crowd{n}") for n in range(4)]
+            for log in crowd:
+                log.start()
+            card.get_by_text(re.compile("还有 . 个会话")).wait_for(state="attached")
+            card.locator('.quota[data-tool="claude"]', has_text=re.compile("更新于 .*，之后又用过$")).wait_for(state="attached")
+            height, room = card.evaluate("el=>[el.scrollHeight, innerHeight - 8]")
+            assert height <= room and card.evaluate("el=>el.scrollWidth<=el.clientWidth"), (height, room)
+            hover(island, True)
+            picture("claude-full", island)
+            hover(island, False)
+            for log in crowd:
+                log.file.close()
+                Path(log.file.name).unlink()
+            rows.filter(has_text="gpt-crowd").first.wait_for(state="detached")
+            write_plan(*falls(monday), (0, 100, 45))
+
+            # Nobody at work: the line has what was used today and what is left of both.
+            codex.end()
+            shows(codex, "刚刚结束")
+            says("^今日2.42k额度 Claude 0% Codex 54%$")
+            picture("claude-idle", island)
+
+            # A reset card clears both counters. The tray can show the old values
+            # until the desktop app writes its next sample.
+            write_plan(*falls(monday), (10, 18, 90))
+            remains("claude", ("5 小时", "82%", "old", "等待 Claude 更新"),
+                    ("7 天", "10%", "old", "等待 Claude 更新"))
+            says("额度 Claude 待更新 Codex 54%$")
+            write_plan(*falls(monday), (10, 18, 90), (0, 0, 0))
+            remains("claude", ("5 小时", "100%", "ok", "首次发送消息后开始计时$"),
+                    ("7 天", "100%", "ok", f"约 {when(monday)} 重置"))
+            says("额度 Claude 100% Codex 54%$")
+            assert "Claude 已用 0%" == app("claude").locator(".limit b").first.get_attribute("title")
+            looks(even, "claude-reset", (1280, 901, 770))
+
             # Codex: 700 before and 40 now. Claude Code: 985 before, then 210, 110 and 60.
             tool = lambda name: page.locator(".sub").get_by_role("button", name=name, exact=True).evaluate("el=>el.click()")
             click('nav [title="用量概览"]')
             click('[aria-label="刷新"]')
             wait('[data-total="2105"]')
+            page.set_viewport_size({"width": 1280, "height": 900})
+            parts = page.locator(".split button")
+            assert [" ".join(part.split()) for part in parts.all_inner_texts()] == [
+                "Claude Code 64.8% 1,365 输入 1,205 输出 160", "Codex 35.2% 740 输入 640 输出 100"], parts.all_inner_texts()
+            models = page.locator(".modelList button")
+            assert len({dot(model) for model in models.all()}) == models.count() == 4
+            for model in models.all():
+                assert dot(model)[1] == ("claude" if "claude" in model.inner_text() else "codex"), model.inner_text()
+            # The daily chart draws each of them on its own, as lines and as bars. Only Claude was used yesterday.
+            trend = page.locator(".trend")
+            def drawn(tools, parts, values):
+                """The colors on the canvas, orange for Claude and blue for Codex, then the legend and the last two days."""
+                page.wait_for_function("""want=>{
+                    const el=document.querySelector(".trend canvas"), seen=new Set();
+                    const {data}=el.getContext("2d").getImageData(0,0,el.width,el.height);
+                    for(let i=0;i<data.length;i+=4)
+                        if(data[i+3]>250&&Math.abs(data[i]-data[i+2])>60) seen.add(data[i]>data[i+2]?"claude":"codex");
+                    return [...seen].sort().join()===want}""", arg=tools, timeout=5000)
+                assert trend.locator(".legend span").all_inner_texts() == parts, trend.locator(".legend").inner_text()
+                numbers = page.evaluate("""()=>echarts.getInstanceByDom(document.querySelector(".trend .canvas"))
+                    .getOption().series.map(s=>s.data.slice(-2).map(d=>d.value))""")
+                assert numbers == values, numbers
+            kind = lambda name: trend.locator(f'.chartMode button:{name}-child').evaluate("el=>el.click()")
+            apart = ["Claude Code", "Codex"], [[985, 380], [0, 740]]
+            drawn("claude,codex", *apart)
+            def marked(*values):
+                """The points that have their number beside them."""
+                page.wait_for_function("""want=>echarts.getInstanceByDom(document.querySelector(".trend .canvas")).getOption()
+                    .series.flatMap(s=>s.data.filter(d=>d.label.show).map(d=>d.value)).join()===want""",
+                    arg=",".join(map(str, values)), timeout=5000)
+            marked(380, 740)
+            # In a month the days are so close that a second number would cover the lines.
+            period = lambda n: page.locator(".controls .fd-segmented input").nth(n).evaluate("el=>el.click()")
+            period(2)
+            trend.locator(".hit button").nth(29).wait_for(state="attached")
+            marked(740)
+            period(1)
+            trend.locator(".hit button").nth(7).wait_for(state="detached")
+            marked(380, 740)
+            said = trend.locator(".hit button").last.get_attribute("aria-label")
+            assert said.startswith(f"{date.today()} 用量 1,120，Claude Code 380，Codex 740，输入 "), said
+            kind("last")
+            drawn("claude,codex", *apart)
+            picture("claude-bars")
+            kind("first")
+            assert page.locator(".sub .tabs button").all_inner_texts() == ["全部", "Claude Code", "Codex"]
+            assert page.locator(".sourceInfo").inner_text().split() == ["Claude", "5", "份", "Codex", "2", "份"], \
+                page.locator(".sourceInfo").inner_text()
             pages = {"用量概览": "claude-overview", "事件明细": "claude-events", "数据源": "claude-sources"}
             def tidy(width):
                 assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth"), width
@@ -813,8 +1035,19 @@ try:
             click('nav [title="用量概览"]')
             tool("Claude Code")
             wait('[data-total="1365"]')
-            tool("Codex")
+            # Alone, too, its models keep the color that means Claude.
+            assert not parts.count() and {dot(model)[1] for model in models.all()} == {"claude"}
+            drawn("claude", ["总用量"], [[985, 380]])
+            kind("last")
+            drawn("claude", ["输入", "输出"], [[855, 350], [130, 30]])
+            kind("first")
+            tool("全部")
+            wait('[data-total="2105"]')
+            parts.nth(1).evaluate("el=>el.click()")
             wait('[data-total="740"]')
+            assert {dot(model)[1] for model in models.all()} == {"codex"}
+            drawn("codex", ["总用量"], [[0, 740]])
+            expect(page.locator(".sub .tabs [aria-pressed=true]")).to_have_text("Codex")
             tool("全部")
             wait('[data-total="2105"]')
             click('.ranking .tabs button:last-child')
@@ -846,7 +1079,8 @@ try:
             click('nav [title="数据源"]')
             source = page.locator(".source")
             for part in (str(sessions), str(projects), "Codex · 2 份文件", "Claude Code · 5 份文件", "相邻累计值之差",
-                         "每次回答"):
+                         "每次回答", str(claude_app / "plan-usage-history.json"), "会话日志里的额度记录",
+                         "右键点它在任务栏右下角的图标"):
                 assert part in source.inner_text(), (part, source.inner_text())
             for log in Codex.logs:
                 log.close()
@@ -856,9 +1090,11 @@ try:
             alert.filter(has_text="读不到 Codex 的日志").wait_for()
             click('nav [title="实时监测"]')
             page.get_by_text("暂时读不到 Codex 的日志").wait_for()
+            expect(app("codex").locator(".state")).to_have_text("暂时读不到日志")
             claude.prompt()
             shows(claude, "正在调用 00:")
-            shows(codex, "正在调用")
+            shows(codex, "刚刚结束|分钟前结束")
+            says(r"^LiveClaude\S+00:\d\d额度 Claude 100% Codex 54%$")
             move(home / "away", sessions)
             page.get_by_text("暂时读不到 Codex 的日志").wait_for(state="detached")
 
@@ -877,8 +1113,8 @@ try:
             clear()
             page.reload()
             page.locator(".sub", has_text="Codex 会话").wait_for()
-            page.locator(".live .metric").first.wait_for()
             # The background looks once a second, and until then the last view stays up.
+            expect(page.locator(".live .app")).to_have_count(1)
             page.locator("main", has_text="Claude").wait_for(state="detached")
             overview(740)
             assert not page.locator(".sub .tabs").count() and not alert.count()
@@ -1007,7 +1243,7 @@ try:
         for width, height in [(1280,900),(1001,760),(990,760),(780,660),(770,600)]:
             resize(width, height)
             click('nav [title="实时监测"]')
-            wait(".live .metrics")
+            wait(".live .app")
             assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
             overview(1088049)
             for theme in ["light","dark"]:
@@ -1110,6 +1346,8 @@ finally:
     if process.poll() is None:
         process.terminate()
         process.wait(8)
+    elif sys.exc_info()[0] not in (None, SystemExit):
+        print("the app had already ended, with code", process.returncode)
     if profile.resolve().parent == scratch.resolve() and profile.name.startswith("ui-"):
         # WebView2 can keep files open, or add some, briefly after the window exits.
         for attempt in range(41):

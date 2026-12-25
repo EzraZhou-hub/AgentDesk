@@ -267,7 +267,11 @@ impl Session {
             let Some(failure) = failure else {
                 return false;
             };
-            let resets = row["quotaLimits"]["resetsAt"].as_i64();
+            let limit = &row["quotaLimits"];
+            let resets = limit["resetsAt"].as_i64();
+            if let Some(resets) = resets.filter(|_| limit["rateLimitType"] == "five_hour") {
+                self.answers.limit(resets);
+            }
             return self.end(End {
                 failure: Some(failure),
                 resets: resets
@@ -340,7 +344,8 @@ impl Session {
                 (call.usage, call.time) = (usage, time);
                 added.ok()
             }
-            Some(_) => None,
+            // A repeated row must not reopen a window after a quota reset.
+            Some(_) => return,
             None => {
                 let window = self.model.as_deref().and_then(window);
                 self.calls.push(Call {
@@ -357,6 +362,7 @@ impl Session {
                 Some(usage)
             }
         };
+        self.answers.add(time);
         if let Some((turn, usage)) = self.open_turn().zip(added) {
             turn.usage.add(usage);
         }
