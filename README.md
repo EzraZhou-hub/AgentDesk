@@ -12,7 +12,11 @@ AgentDesk 是一款 Windows x64 桌面应用，在本机只读分析 Claude Code
 
 ## 安装试用版
 
-源码仓库不包含安装包。已有安装包时，请在装有 WebView2 的 Windows x64 电脑上双击 `AgentDesk-0.5.3-x64-Setup.exe` 并确认安装。升级前请关闭 AgentDesk，安装程序会替换旧版并保留用户数据。安装包未签名，仅供内部试用。卸载时会移除桌面和开始菜单的快捷方式，保留 `%LOCALAPPDATA%\AgentDesk` 中的用户数据。
+源码仓库不包含安装包。已有安装包时，请在装有 WebView2 的 Windows x64 电脑上双击 `AgentDesk-0.5.4-x64-Setup.exe` 并确认安装。升级前请关闭 AgentDesk，安装程序会替换旧版并保留用户数据。安装包未签名，仅供内部试用。卸载时会移除桌面和开始菜单的快捷方式，保留 `%LOCALAPPDATA%\AgentDesk` 中的用户数据。
+
+## v0.5.4 新图标
+
+桌面快捷方式、开始菜单、安装包、应用侧栏和 Windows 通知统一使用蓝橙双色的对话气泡图标。系统托盘使用简化版，方便在小尺寸下辨认。
 
 ## v0.5.3 以 Token 用量为主
 

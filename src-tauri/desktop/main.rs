@@ -68,6 +68,15 @@ fn claim(data: &Path, background: bool) -> io::Result<Option<fs::File>> {
 }
 
 fn install_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
+
+    // Use the flat artwork at the taskbar's native size to keep the two bars distinct.
+    let icon = match unsafe { GetSystemMetrics(SM_CXSMICON) } {
+        16 => tauri::include_image!("icons/tray-16.png"),
+        20 => tauri::include_image!("icons/tray-20.png"),
+        24 => tauri::include_image!("icons/tray-24.png"),
+        _ => tauri::include_image!("icons/tray-32.png"),
+    };
     let menu = MenuBuilder::new(app)
         .text("open", "打开 AgentDesk")
         .item(&island::switch(app.handle())?)
@@ -77,7 +86,7 @@ fn install_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .text("quit", "退出 AgentDesk")
         .build()?;
     TrayIconBuilder::new()
-        .icon(app.default_window_icon().ok_or("缺少托盘图标")?.clone())
+        .icon(icon)
         .tooltip("AgentDesk · 单击打开，右键退出")
         .menu(&menu)
         .show_menu_on_left_click(false)

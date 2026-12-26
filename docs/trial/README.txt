@@ -1,4 +1,4 @@
-AgentDesk 0.5.3 | Windows x64 | 内部试用 / Internal trial
+AgentDesk 0.5.4 | Windows x64 | 内部试用 / Internal trial
 
 中文使用说明
 
@@ -18,7 +18,7 @@ AgentDesk 同时读取 Claude Code 和 Codex 的本机日志。「实时监测�
 
 需要 Windows x64 和已安装的 Microsoft Edge WebView2 Runtime。安装包未签名，未捆绑运行时。离线机器请预先准备 Microsoft WebView2 Evergreen 独立安装程序 x64。
 
-升级前请关闭 AgentDesk，安装程序会替换旧版并保留用户数据。双击 AgentDesk-0.5.3-x64-Setup.exe 并确认安装。安装完成后，当前用户的桌面和开始菜单都会创建 AgentDesk 快捷方式。正常启动会自动只读扫描 CODEX_HOME 下的 sessions 和 CLAUDE_CONFIG_DIR 下的 projects，未设置时使用当前用户的 .codex\sessions 和 .claude\projects。打开后停在「实时监测」，显示各会话的状态、模型和 Token 用量，每次模型调用结束后约 1 秒更新。「用量概览」显示近 7 天用量，每结束一轮会自动更新。点击事件可核对来源、行号和计数变化。
+升级前请关闭 AgentDesk，安装程序会替换旧版并保留用户数据。双击 AgentDesk-0.5.4-x64-Setup.exe 并确认安装。安装完成后，当前用户的桌面和开始菜单都会创建 AgentDesk 快捷方式。正常启动会自动只读扫描 CODEX_HOME 下的 sessions 和 CLAUDE_CONFIG_DIR 下的 projects，未设置时使用当前用户的 .codex\sessions 和 .claude\projects。打开后停在「实时监测」，显示各会话的状态、模型和 Token 用量，每次模型调用结束后约 1 秒更新。「用量概览」显示近 7 天用量，每结束一轮会自动更新。点击事件可核对来源、行号和计数变化。
 
 如需跳过自动扫描，安装后按 Win + R，输入 "%LOCALAPPDATA%\Programs\AgentDesk\agentdesk.exe" --no-scan，跳过启动扫描。在「数据源」可关闭启动扫描、重新自动识别或手动选择其他日志目录。未找到日志且没有缓存时会显示空状态。缓存含本地路径、项目、模型和会话标识，请勿分享私人数据。
 
@@ -44,7 +44,7 @@ A small black island at the top of the screen shows the sessions that need you f
 
 Requires 64-bit Windows and Microsoft Edge WebView2 Runtime. This unsigned installer does not include the runtime. For offline systems, prepare the x64 Evergreen Standalone Installer in advance.
 
-Close AgentDesk before upgrading. Setup replaces the previous version and keeps user data. Double-click AgentDesk-0.5.3-x64-Setup.exe and confirm the per-user installation. Shortcuts appear on your desktop and Start menu. A normal launch automatically reads sessions under CODEX_HOME and projects under CLAUDE_CONFIG_DIR or, if unset, %USERPROFILE%\.codex\sessions and %USERPROFILE%\.claude\projects. It opens on 实时监测, which shows the state of each session, its model and its tokens about a second after each model call ends. The overview (用量概览) shows the last seven days and updates when a turn ends. Open an event to inspect its source, line and delta. The interface is in Chinese.
+Close AgentDesk before upgrading. Setup replaces the previous version and keeps user data. Double-click AgentDesk-0.5.4-x64-Setup.exe and confirm the per-user installation. Shortcuts appear on your desktop and Start menu. A normal launch automatically reads sessions under CODEX_HOME and projects under CLAUDE_CONFIG_DIR or, if unset, %USERPROFILE%\.codex\sessions and %USERPROFILE%\.claude\projects. It opens on 实时监测, which shows the state of each session, its model and its tokens about a second after each model call ends. The overview (用量概览) shows the last seven days and updates when a turn ends. Open an event to inspect its source, line and delta. The interface is in Chinese.
 
 To skip the initial scan, press Win + R and enter "%LOCALAPPDATA%\Programs\AgentDesk\agentdesk.exe" --no-scan to skip startup scanning. Under 数据源, disable scanning on startup, retry detection or choose another log directory. If logs and cache are unavailable, the dashboard stays empty. Scanning is read-only. Cache metadata includes paths, projects, models and session IDs. Keep it private.
 
