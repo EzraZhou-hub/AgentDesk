@@ -18,6 +18,8 @@ export type NotifySettings = {
   quota: boolean;
   sound: 'off' | 'default' | 'im' | 'mail' | 'reminder' | 'sms';
   names: boolean;
+  /** Minutes without input that count as an absence. None do if it is 0. */
+  away: number;
   quiet: 'off' | 'hour' | 'morning' | 'always';
   until: string | null;
   /** Windows itself keeps them from showing. */
@@ -114,8 +116,22 @@ export function Settings({ theme, setTheme, close }: {
             </select>
           </label>
           {notify && (
-            <Toggle title="显示会话名称" hint="Claude Code 和 Codex 根据对话内容起的名称，显示在主窗口、灵动岛和通知里。"
+            <Toggle title="显示会话名称和步骤"
+              hint="名称和步骤由 Claude Code 和 Codex 根据对话内容写成，显示在主窗口和灵动岛里，通知里只有名称。"
               checked={notify.names} change={(names) => tell({ names })} />
+          )}
+          {notify && (
+            <label>
+              <span>回来时汇总
+                <small>键盘和鼠标停了这么久再动，就在灵动岛汇总期间的会话和用量。</small>
+              </span>
+              <select value={notify.away} onChange={(e) => tell({ away: Number(e.target.value) })}>
+                <option value={0}>关闭</option>
+                <option value={10}>10 分钟以上</option>
+                <option value={30}>30 分钟以上</option>
+                <option value={60}>1 小时以上</option>
+              </select>
+            </label>
           )}
         </fieldset>
         <h3>通知</h3>
@@ -147,7 +163,7 @@ export function Settings({ theme, setTheme, close }: {
                     <small>
                       {notify.until
                         ? moment(notify.until, new Date().toISOString()) + ' 自动关闭'
-                        : '期间不弹通知，灵动岛照常显示。'}
+                        : '期间不弹通知和摘要，灵动岛照常显示。'}
                     </small>
                   </span>
                   <select value={notify.quiet}

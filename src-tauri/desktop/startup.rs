@@ -81,24 +81,30 @@ impl Drop for Apartment {
 }
 
 impl Startup {
+    /// What it takes for another copy to use the same data.
+    fn arguments(&self) -> Result<String, &'static str> {
+        let Some(data) = &self.data_dir else {
+            return Ok(String::new());
+        };
+        let path = data.to_str().ok_or("无法识别数据目录")?;
+        let end = if path.ends_with('\\') { "\\" } else { "" };
+        Ok(format!(" --data-dir \"{path}{end}\""))
+    }
+
+    /// What Windows runs for a link of ours.
+    pub fn command(&self) -> Result<String, String> {
+        let exe = env::current_exe().map_err(|e| e.to_string())?;
+        let arguments = self.arguments()?;
+        Ok(format!("\"{}\"{arguments} --clicked \"%1\"", exe.display()))
+    }
+
     fn update(&self, enabled: Option<bool>) -> Result<bool, String> {
         let _apartment = Apartment::enter().map_err(|e| e.to_string())?;
         let dir = match &self.test_dir {
             Some(path) => path.clone(),
             None => startup_dir().map_err(|e| e.to_string())?,
         };
-        let mut args = "--background".to_string();
-        if let Some(data) = &self.data_dir {
-            let path = data.to_str().ok_or("无法识别数据目录")?;
-            args.push_str(&format!(
-                " --data-dir \"{}\"",
-                if path.ends_with('\\') {
-                    format!("{path}\\")
-                } else {
-                    path.to_owned()
-                }
-            ));
-        }
+        let args = format!("--background{}", self.arguments()?);
         shortcut(&dir, &args, enabled).map_err(|e| e.to_string())
     }
 }
@@ -123,10 +129,18 @@ mod tests {
             test_dir: Some(dir.path().into()),
             data_dir: Some(dir.path().join("用户 数据")),
         };
+        let command = startup.command().unwrap();
+        assert!(
+            command.ends_with("用户 数据\" --clicked \"%1\""),
+            "{command}"
+        );
         assert!(!startup.update(None).unwrap());
         assert!(startup.update(Some(true)).unwrap());
         assert!(startup.update(None).unwrap());
         let data = startup.data_dir.take();
+        let exe = env::current_exe().unwrap();
+        let command = format!("\"{}\" --clicked \"%1\"", exe.display());
+        assert_eq!(startup.command().unwrap(), command);
         assert!(startup.update(Some(false)).is_err());
         startup.data_dir = data;
         assert!(!startup.update(Some(false)).unwrap());

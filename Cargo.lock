@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-probe"
-version = "0.5.4"
+version = "0.5.7"
 dependencies = [
  "agentdesk-ledger",
  "agentdesk-scanner",

@@ -1,9 +1,11 @@
-import { useLayoutEffect, useRef, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Icon } from './Charts';
+import { pass, receiver, useHandover } from './handover';
 import {
-  type Report, type Row, type Counts, type Task, effortLabel, leaf, num, path, rules, statuses, toolNames,
+  type Report, type Row, type Counts, type Task, type Tool, effortLabel, leaf, num, path, rules, statuses, toolNames,
 } from './model';
-import { clientName, evidence, label, reachable, status, wayBack } from './sessions';
+import { Bar } from './Live';
+import { clientName, evidence, label, progress, reachable, status, wayBack } from './sessions';
 
 export function Modal({
   title,
@@ -130,23 +132,83 @@ export function Evidence({ e, close }: { e: Row; close: () => void }) {
   );
 }
 
+/** The list that a session keeps of its work. */
+function Steps({ task }: { task: Task }) {
+  const { steps } = task;
+  return (
+    <div className="plan">
+      <div className="between"><b>步骤</b><small>{progress(task)!.words}</small></div>
+      <Bar steps={steps} />
+      {steps.some((step) => step.text) ? (
+        <ol>
+          {steps.map(({ stage, text }, i) => (
+            <li key={i} data-stage={stage}>
+              {stage === 'done' ? <Icon id="checkmark" /> : <i />}
+              {text ?? '第 ' + (i + 1) + ' 步'}
+              {stage === 'doing' && <small>正在做</small>}
+            </li>
+          ))}
+        </ol>
+      ) : <small>步骤写了什么属于对话内容，在设置里打开「显示会话名称和步骤」后才显示。</small>}
+    </div>
+  );
+}
+
+/** All that another app gets to know of a session, before it does. */
+function Handover({ task, closed, back }: { task: Task; closed: Tool[]; back: () => void }) {
+  const { parcel, note, to, ready, warning, hint, fill, copy } = useHandover(task, closed);
+  return (
+    <>
+      <p>
+        内容从这个会话的日志里摘取，没有调用模型。填到 {to} 后由你确认再发送。
+        {parcel?.brief && '全文放不进链接，填过去的是缩短的一份，要完整的请复制。'}
+      </p>
+      {warning && <div className="banner warning" role="status">{warning}</div>}
+      {parcel ? <textarea readOnly aria-label="要交过去的内容" value={parcel.text} />
+        : !note && <p role="status">正在整理…</p>}
+      {note && <p role="status" className={note.failed ? 'failed' : undefined}>{note.words}</p>}
+      {hint && <p id="hint" role="status">{hint}</p>}
+      <div className="tools">
+        <button className="back" autoFocus onClick={back}>返回</button>
+        <button disabled={!ready} onClick={copy}>复制全文</button>
+        {parcel?.app !== false && (
+          <button className="primary" aria-describedby="hint" disabled={!ready} onClick={fill}>填到 {to}</button>
+        )}
+      </div>
+    </>
+  );
+}
+
 /** What is known about a session and what that is based on. */
-export function SessionDetails({ task, now, reason, close, jump, events }: {
+export function SessionDetails({ task, now, both, closed, reason, close, jump, events }: {
   task: Task;
   now: string;
+  /** Whether there is another app that can go on with it. */
+  both: boolean;
+  /** Those that the user has not opened. */
+  closed: Tool[];
   /** Why its window could not be brought up. */
   reason?: string | null;
   close: () => void;
   jump: () => void;
   events: (id: string) => void;
 }) {
+  const [handing, setHanding] = useState<boolean>();
   const time = (t: string | null) => t?.slice(0, 19).replace('T', ' ');
+  if (handing) {
+    return (
+      <Modal title={`把 ${leaf(task.project)} 交给 ${receiver(task)}`} close={close}>
+        <Handover task={task} closed={closed} back={() => setHanding(false)} />
+      </Modal>
+    );
+  }
   return (
     <Modal title={[leaf(task.project), label(task, now)].filter(Boolean).join(' · ')} close={close}>
       <div data-state={task.state}>
         <span className="state">{status(task, now)}</span>
         <p>{evidence(task, now)}</p>
       </div>
+      {!!task.steps.length && <Steps task={task} />}
       <dl>
         {[
           ['项目', task.project && path(task.project)],
@@ -154,11 +216,12 @@ export function SessionDetails({ task, now, reason, close, jump, events }: {
           ['会话标识', task.id],
           ['开始', time(task.opened)],
           ['最后记录', time(task.seen)],
+          task.changed > 0 && ['本轮改动', `项目里 ${task.changed} 个文件，不含命令改的`],
           ['日志文件', task.log && path(task.log)],
-        ].map(([k, v]) => (
-          <div key={k}>
-            <dt>{k}</dt>
-            <dd>{v ?? '未知'}</dd>
+        ].map((row) => row && (
+          <div key={row[0]}>
+            <dt>{row[0]}</dt>
+            <dd>{row[1] ?? '未知'}</dd>
           </div>
         ))}
       </dl>
@@ -166,6 +229,9 @@ export function SessionDetails({ task, now, reason, close, jump, events }: {
       {task.id && (
         <div className="tools">
           {reachable(task) && <button onClick={jump}>{wayBack(task)}</button>}
+          {both && (
+            <button autoFocus={handing === false} onClick={() => setHanding(true)} {...pass(task, closed)} />
+          )}
           <button onClick={() => events(task.id!)}>查看用量事件</button>
         </div>
       )}

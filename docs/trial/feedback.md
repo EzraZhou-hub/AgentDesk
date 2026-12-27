@@ -1,4 +1,4 @@
-# AgentDesk 0.5.4 试用反馈 / Trial feedback
+# AgentDesk 0.5.7 试用反馈 / Trial feedback
 
 只记录操作体验，无需填写个人数据。 / Report usability only. Do not include personal data.
 
@@ -18,6 +18,9 @@
 | 多个会话时能否快速找到要处理的那个 / Found the session that needed attention | |
 | 通知有无误报、漏报或重复 / False, missing or repeated notifications | |
 | 单击后是否回到正确的会话 / A click led to the right session | |
+| 能否看出任务做到第几步 / Could tell how far a task was | |
+| 回来时的摘要是否准确 / The summary after an absence was right | |
+| 交给另一边后能否接着做 / The other app could go on with a session | |
 | 最先卡住的操作 / First point of friction | |
 | 误解的文字或数字 / Confusing label or number | |
 | 最想改进的一点 / Most useful improvement | |

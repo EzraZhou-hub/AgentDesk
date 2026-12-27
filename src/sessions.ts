@@ -1,4 +1,4 @@
-import { type State, type Task, toolNames } from './model';
+import { type Action, type Away, type State, type Task, toolNames } from './model';
 import { moment } from './quota';
 
 /** The same words as in notify.rs. */
@@ -9,6 +9,15 @@ const reasons = {
   login: '需要重新登录',
   busy: '服务繁忙',
   other: '',
+};
+const actions: Record<Action, string> = {
+  command: '执行命令',
+  edit: '改文件',
+  read: '读文件',
+  web: '查网页',
+  browser: '操作浏览器',
+  agent: '等子任务',
+  other: '使用工具',
 };
 
 export function clientName({ tool, client }: Task) {
@@ -23,9 +32,9 @@ export function clientName({ tool, client }: Task) {
 export const keyOf = (task: Task) => task.id ?? task.log ?? '';
 /** Its window may be found. Editors offer no way to a single session. */
 export const reachable = ({ id, client }: Task) => !!id && (client === 'desktop' || client === 'cli');
-/** Only Codex opens the session itself. */
+/** Only Codex shows the session itself. */
 export const wayBack = ({ tool, client }: Task) =>
-  tool === 'claude' && client === 'desktop' ? '打开 Claude' : '回到会话';
+  tool === 'claude' && client === 'desktop' ? '切换到 Claude' : '回到会话';
 /** These do not go on without the user. */
 export const waits = ({ state }: { state: State }) => ['approval', 'asking', 'failed'].includes(state);
 /** What goes on in some sessions, in a few words. */
@@ -46,24 +55,61 @@ export function elapsed(ms: number) {
   return s < 3600 ? tail : Math.floor(s / 3600) + ':' + tail;
 }
 
+/** A stretch of time in words. */
+export function span(ms: number) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return s + ' 秒';
+  const [minutes, hours, days] = [Math.floor(s / 60), Math.floor(s / 3600), Math.floor(s / 86400)];
+  if (!hours) return minutes + ' 分钟';
+  const [whole, rest] = days ? [days + ' 天', hours % 24 && hours % 24 + ' 小时']
+    : [hours + ' 小时', minutes % 60 && minutes % 60 + ' 分钟'];
+  return rest ? whole + ' ' + rest : whole;
+}
+
+/** A call that takes its time. Shorter ones would only flicker. */
+function busyWith({ act }: Partial<Pick<Task, 'act'>>, now: string) {
+  const ms = act ? Date.parse(now) - Date.parse(act.since) : 0;
+  return act && ms >= 5000 ? `正在${actions[act.action]}，已 ${span(ms)}` : '';
+}
+
+/** How far a session is in its own list. */
+export function progress({ steps, state }: Task) {
+  if (!steps.length) return;
+  const stages = steps.map((step) => step.stage);
+  const done = stages.filter((stage) => stage === 'done').length;
+  // Several can be in progress at once. The last one of them is the latest.
+  const at = stages.lastIndexOf('doing') + 1;
+  const count = `${at || done}/${steps.length}`;
+  const going = state === 'running' || state === 'approval' || state === 'asking';
+  return {
+    count,
+    words: at ? `${going ? '' : '停在'}第 ${count} 步` : '已完成 ' + count,
+    text: steps[at - 1]?.text,
+    share: (done + (at ? .5 : 0)) / steps.length,
+    /** There is nothing more to say about it. */
+    over: state === 'finished' && done === steps.length,
+  };
+}
+
 function why({ failure, resets }: Partial<Pick<Task, 'failure' | 'resets'>>, now: string) {
   const reason = failure && reasons[failure];
   return reason && resets ? `${reason}，${moment(resets, now)} 重置` : reason;
 }
 
 export function status(
-  task: Pick<Task, 'tool' | 'state' | 'since'> & Partial<Pick<Task, 'failure' | 'resets'>>, now: string,
+  task: Pick<Task, 'tool' | 'state' | 'since'> & Partial<Pick<Task, 'failure' | 'resets' | 'act'>>, now: string,
 ) {
   const ms = Date.parse(now) - Date.parse(task.since);
   const minutes = Math.floor(ms / 60000);
   const ago = minutes < 1 ? '刚刚' : minutes + ' 分钟前';
   const reason = why(task, now);
+  const call = busyWith(task, now);
   switch (task.state) {
     // Claude Code says so itself. For Codex it is a guess.
     case 'approval': return (task.tool === 'claude' ? '等你批准 ' : '可能在等你批准 ') + elapsed(ms);
     case 'asking': return '等你回答 ' + elapsed(ms);
     case 'failed': return ago + '失败' + (reason ? ' · ' + reason : '');
-    case 'running': return '正在调用 ' + elapsed(ms);
+    case 'running': return (call ? call + ' · 本轮 ' : '正在调用 ') + elapsed(ms);
     case 'stalled': return `可能已中断 · ${minutes} 分钟没有新记录`;
     case 'interrupted': return ago + '中断';
     case 'finished': return ago + '结束';
@@ -75,8 +121,31 @@ export function status(
 export function brief(task: Task, now: string) {
   const reason = task.failure && reasons[task.failure];
   if (task.state === 'failed' && reason) return '失败 · ' + reason;
-  return task.state === 'stalled' ? '可能已中断' : status(task, now);
+  if (task.state === 'stalled') return '可能已中断';
+  return (task.state === 'running' && busyWith(task, now)) || status(task, now);
 }
+
+/** What else there is to say about one that stopped by itself. */
+export function halt({ state, since, resets }: Task, now: string) {
+  if (state === 'stalled') return Math.floor((Date.parse(now) - Date.parse(since)) / 60000) + ' 分钟没有新记录';
+  return state === 'failed' && resets ? moment(resets, now) + ' 重置' : '';
+}
+
+/** How a session came out, for someone who was not there. */
+export function outcome(task: Task, now: string) {
+  const at = progress(task);
+  const files = task.changed > 0 && `改了 ${task.changed} 个文件`;
+  const join = (...parts: (string | false | undefined)[]) => parts.filter(Boolean).join('，');
+  if (task.state !== 'finished') return { done: false, words: brief(task, now), more: join(at?.words, files) };
+  const took = task.started && elapsed(Date.parse(task.since) - Date.parse(task.started));
+  return {
+    // Only its own list can say so. The end of a turn does not mean that much.
+    done: !!at?.over,
+    words: !at ? '本轮结束' : at.over ? '做完了' : at.words,
+    more: join(files, took ? '用时 ' + took : undefined),
+  };
+}
+export const gone = ({ from, to }: Away) => '你离开了 ' + span(Date.parse(to) - Date.parse(from));
 
 /** What the logs say, and what is only a guess. */
 export function evidence(task: Task, now: string) {

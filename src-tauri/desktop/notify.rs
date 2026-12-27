@@ -1,5 +1,9 @@
 //! Windows notifications: what to say, how loud, and when to stay quiet.
-use crate::jump;
+use crate::{
+    away::{self, Input},
+    jump,
+    startup::Startup,
+};
 use agentdesk_ledger::{
     Tool,
     alerts::{About, Alert, Low, News},
@@ -9,7 +13,7 @@ use chrono::{DateTime, Days, Local, NaiveTime, TimeDelta};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     error::Error,
     fs,
     io::{self, Write},
@@ -26,26 +30,20 @@ use tauri::{
 };
 use windows::{
     Data::Xml::Dom::XmlDocument,
-    Foundation::TypedEventHandler,
     UI::Notifications::{
         NotificationSetting, ToastNotification, ToastNotificationManager, ToastNotifier,
     },
     Win32::{
-        System::{
-            Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW},
-            SystemInformation::GetTickCount,
-        },
-        UI::{
-            Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
-            WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
-        },
+        System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW},
+        UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
     },
     core::HSTRING,
 };
 
 type Time = DateTime<Local>;
 
-/// Who Windows names as the sender. Development copies are a different one.
+/// Who Windows names as the sender, and what the links to it begin with.
+/// Development copies are a different one.
 const SENDER: &str = if cfg!(debug_assertions) {
     "dev.agentdesk.desktop.debug"
 } else {
@@ -93,8 +91,12 @@ pub struct Settings {
     finished: bool,
     quota: bool,
     sound: Sound,
-    /// Show what each session is called, here and in both windows.
+    /// Show what each session is called, here and in both windows, where its
+    /// steps are shown as well.
     names: bool,
+    /// After how many minutes without input somebody was away and gets a
+    /// summary. Never if it is 0.
+    away: u8,
     quiet: Quiet,
     until: Option<Time>,
 }
@@ -108,6 +110,7 @@ impl Default for Settings {
             quota: true,
             sound: Sound::Default,
             names: false,
+            away: 10,
             quiet: Quiet::Off,
             until: None,
         }
@@ -123,6 +126,7 @@ pub enum Edit {
     Quota(bool),
     Sound(Sound),
     Names(bool),
+    Away(u8),
     Quiet(Quiet),
 }
 
@@ -135,6 +139,7 @@ impl Settings {
             Edit::Quota(value) => self.quota = value,
             Edit::Sound(value) => self.sound = value,
             Edit::Names(value) => self.names = value,
+            Edit::Away(value) => self.away = value,
             Edit::Quiet(value) => {
                 self.quiet = value;
                 self.until = match value {
@@ -197,6 +202,12 @@ fn tag(id: &str) -> String {
     letters.take(64).collect()
 }
 
+/// Which one a link is from. Anybody can write such a link.
+pub fn from_link(link: &str) -> String {
+    link.split_once(':')
+        .map_or_else(String::new, |(_, rest)| tag(rest))
+}
+
 /// Make text from a log safe for XML and no longer than anyone reads.
 fn clean(text: &str) -> String {
     let mut safe = String::new();
@@ -219,16 +230,14 @@ struct Toast {
     /// A new one takes the place of an older one with the same tag.
     tag: String,
     texts: Vec<String>,
-    /// Opens the session in its own app, even when this one is closed.
-    link: Option<String>,
-    /// Where a click leads without a link. The main window if nowhere.
+    /// Where a click leads. The main window if nowhere.
     task: Option<Task>,
 }
 
 impl Toast {
     fn of(alert: &Alert) -> Self {
         let task = match &alert.about {
-            About::Task(task) => task,
+            About::Task(task) => task.as_ref(),
             About::Quota(Low { tool, window }) => {
                 let name = match window.minutes {
                     n if n % 1440 == 0 => format!("{} 天", n / 1440),
@@ -249,7 +258,6 @@ impl Toast {
                 return Self {
                     tag: format!("quota-{}", tool.code()),
                     texts,
-                    link: None,
                     task: None,
                 };
             }
@@ -265,11 +273,9 @@ impl Toast {
             name.map_or(tool.into(), |name| format!("{tool} · {name}")),
         ];
         texts.extend(reason(task, alert.at));
-        let linked = task.tool == Tool::Codex && task.client == Client::Desktop;
         Self {
             tag: tag(id),
             texts,
-            link: jump::link(id).filter(|_| linked),
             task: Some(task.clone()),
         }
     }
@@ -281,7 +287,6 @@ impl Toast {
                 "AgentDesk 通知测试".into(),
                 "能看到这条，说明通知可以正常弹出。".into(),
             ],
-            link: None,
             task: None,
         }
     }
@@ -292,9 +297,9 @@ impl Toast {
             .iter()
             .map(|text| format!("<text>{}</text>", clean(text)))
             .collect();
-        let link = self.link.as_ref().map_or_else(String::new, |link| {
-            format!(r#" activationType="protocol" launch="{}""#, clean(link))
-        });
+        // Every click comes back here, also from the notification center. Windows
+        // would start an app that is not open for a link that leads there.
+        let link = format!("{SENDER}:{}", clean(&self.tag));
         let event = match sound {
             Sound::Off => None,
             Sound::Default => Some("Default"),
@@ -308,7 +313,7 @@ impl Toast {
             |event| format!(r#"src="ms-winsoundevent:Notification.{event}""#),
         );
         format!(
-            r#"<toast{link}><visual><binding template="ToastGeneric">{texts}</binding></visual><audio {audio}/></toast>"#
+            r#"<toast activationType="protocol" launch="{link}"><visual><binding template="ToastGeneric">{texts}</binding></visual><audio {audio}/></toast>"#
         )
     }
 }
@@ -353,14 +358,26 @@ fn reason(task: &Task, now: Time) -> Option<String> {
     })
 }
 
+/// Why a session does not go on by itself.
+pub fn trouble(task: &Task, now: Time) -> Option<String> {
+    let headline = headline(task);
+    match task.state {
+        Doing::Failed => Some(reason(task, now).unwrap_or_else(|| headline.into())),
+        Doing::Stalled => Some(format!("{headline}，{}", reason(task, now)?)),
+        Doing::Interrupted => Some("本轮被中断".into()),
+        _ => None,
+    }
+}
+
 pub struct Notify {
     file: PathBuf,
     /// Tests write down what would be shown.
     log: Option<PathBuf>,
     settings: Mutex<Settings>,
+    /// Those that are still up, by their tags, and where a click on them leads.
+    shown: Mutex<HashMap<String, Option<Task>>>,
     outbox: Sender<News>,
     inbox: Mutex<Option<Receiver<News>>>,
-    app: OnceLock<AppHandle>,
     menu: OnceLock<Vec<CheckMenuItem<Wry>>>,
 }
 
@@ -377,15 +394,50 @@ impl Notify {
             log: test.then(|| data.join("notices.jsonl")),
             file,
             settings: Mutex::new(settings),
+            shown: Mutex::default(),
             outbox,
             inbox: Mutex::new(Some(inbox)),
-            app: OnceLock::new(),
             menu: OnceLock::new(),
         })
     }
 
     pub fn names(&self) -> bool {
         self.settings.lock().unwrap().names
+    }
+
+    /// How long somebody has to be away to get a summary.
+    pub fn away(&self) -> Option<TimeDelta> {
+        let minutes = self.settings.lock().unwrap().away;
+        (minutes > 0).then(|| TimeDelta::minutes(minutes.into()))
+    }
+
+    /// When somebody was last at the keyboard or the mouse.
+    pub fn input(&self, now: Time) -> Option<Input> {
+        match &self.log {
+            Some(log) => away::pretended(&log.with_file_name("idle"), now),
+            None => away::input(now),
+        }
+    }
+
+    /// Tests see neither windows nor other programs.
+    pub fn testing(&self) -> bool {
+        self.log.is_some()
+    }
+
+    /// Whether the user has the desktop app of a tool open. For tests they do,
+    /// unless there is a file that says otherwise.
+    pub fn is_open(&self, tool: Tool) -> bool {
+        match &self.log {
+            Some(log) => !log.with_file_name("closed").exists(),
+            None => jump::is_open(tool),
+        }
+    }
+
+    /// Those that are on this computer, but not open.
+    pub fn closed(&self) -> Vec<Tool> {
+        let mut tools = vec![Tool::Claude, Tool::Codex];
+        tools.retain(|&tool| !self.is_open(tool) && (self.testing() || jump::linked(tool)));
+        tools
     }
 
     /// Pass on what is new. It is shown from another thread.
@@ -442,6 +494,9 @@ impl Notify {
 
     fn show(&self, toast: &Toast, sound: Sound) -> Result<(), Box<dyn Error>> {
         let xml = toast.xml(sound);
+        let mut shown = self.shown.lock().unwrap();
+        shown.insert(toast.tag.clone(), toast.task.clone());
+        drop(shown);
         if self.note(json!({"tag": toast.tag, "xml": xml})) {
             return Ok(());
         }
@@ -450,78 +505,53 @@ impl Notify {
         let item = ToastNotification::CreateToastNotification(&doc)?;
         item.SetTag(&HSTRING::from(&toast.tag))?;
         item.SetGroup(&HSTRING::from(GROUP))?;
-        if toast.link.is_none()
-            && let Some(app) = self.app.get().cloned()
-        {
-            let task = toast.task.clone();
-            item.Activated(&TypedEventHandler::new(move |_, _| {
-                match &task {
-                    Some(task) => drop(jump::follow(&app, task, true)),
-                    None => crate::restore(&app),
-                }
-                Ok(())
-            }))?;
-        }
         notifier()?.Show(&item)?;
         Ok(())
     }
 
+    /// Where a click on one leads. Those of an earlier run are not known any more.
+    pub fn clicked(&self, tag: &str) -> Option<Task> {
+        self.shown.lock().unwrap().remove(tag).flatten()
+    }
+
+    /// Take one back, if it is still up.
     fn withdraw(&self, tag: &str) -> Result<(), Box<dyn Error>> {
-        if self.note(json!({"tag": tag})) {
+        let up = self.shown.lock().unwrap().remove(tag).is_some();
+        if !up || self.note(json!({"tag": tag})) {
             return Ok(());
         }
         let history = ToastNotificationManager::History()?;
         history.RemoveGroupedTagWithId(&tag.into(), &GROUP.into(), &SENDER.into())?;
         Ok(())
     }
+
+    fn deliver(&self, news: News) {
+        let settings = self.current();
+        for id in &news.settled {
+            report(self.withdraw(&tag(id)));
+        }
+        for alert in &news.alerts {
+            let toast = Toast::of(alert);
+            report(
+                if settings.wants(alert) && (self.testing() || !in_view(alert)) {
+                    self.show(&toast, settings.sound)
+                } else {
+                    // What it said before is out of date all the same.
+                    self.withdraw(&toast.tag)
+                },
+            );
+        }
+    }
+}
+
+fn report(done: Result<(), impl std::fmt::Display>) {
+    if let Err(e) = done {
+        eprintln!("{e}");
+    }
 }
 
 fn notifier() -> windows::core::Result<ToastNotifier> {
     ToastNotificationManager::CreateToastNotifierWithId(&SENDER.into())
-}
-
-/// Shows what comes in and remembers what is still up.
-struct Toaster {
-    notify: Arc<Notify>,
-    shown: HashSet<String>,
-}
-
-impl Toaster {
-    fn new(notify: Arc<Notify>) -> Self {
-        Self {
-            notify,
-            shown: HashSet::new(),
-        }
-    }
-
-    fn deliver(&mut self, news: News) {
-        let settings = self.notify.current();
-        for id in &news.settled {
-            self.withdraw(&tag(id));
-        }
-        for alert in &news.alerts {
-            let mut toast = Toast::of(alert);
-            let testing = self.notify.log.is_some();
-            toast.link = toast.link.filter(|_| testing || jump::linked());
-            if !settings.wants(alert) || !testing && in_view(alert) {
-                // What it said before is out of date all the same.
-                self.withdraw(&toast.tag);
-                continue;
-            }
-            match self.notify.show(&toast, settings.sound) {
-                Ok(()) => drop(self.shown.insert(toast.tag)),
-                Err(e) => eprintln!("{e}"),
-            }
-        }
-    }
-
-    fn withdraw(&mut self, tag: &str) {
-        if self.shown.remove(tag)
-            && let Err(e) = self.notify.withdraw(tag)
-        {
-            eprintln!("{e}");
-        }
-    }
 }
 
 /// The user is working in the app of the session, which shows what it does.
@@ -530,32 +560,35 @@ fn in_view(alert: &Alert) -> bool {
         About::Task(task) if task.client == Client::Desktop => task.tool,
         _ => return false,
     };
-    let mut last = LASTINPUTINFO {
-        cbSize: size_of::<LASTINPUTINFO>() as u32,
-        ..Default::default()
-    };
+    let now = Local::now();
+    let here = away::input(now).is_some_and(|input| now - input.at < TimeDelta::minutes(1));
     let mut pid = 0;
-    let here = unsafe {
+    unsafe {
         GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
-        GetLastInputInfo(&mut last).as_bool() && GetTickCount().wrapping_sub(last.dwTime) < 60_000
-    };
+    }
     here && jump::image(pid).is_some_and(|path| jump::is_app(tool, &path))
 }
 
-/// Windows takes the name and the picture of a sender from the registry.
-fn register(icon: &Path) -> Result<(), Box<dyn Error>> {
+/// Windows takes the name and the picture of a sender from the registry, and
+/// what to run for its links.
+fn register(icon: &Path, command: &str) -> Result<(), Box<dyn Error>> {
     if fs::read(icon).ok().as_deref() != Some(ICON) {
         fs::write(icon, ICON)?;
     }
     let icon = icon.to_string_lossy();
-    let key = HSTRING::from(format!(r"Software\Classes\AppUserModelId\{SENDER}"));
-    for (name, value) in [
-        ("DisplayName", "AgentDesk"),
-        ("IconUri", icon.trim_start_matches(r"\\?\")),
+    let sender = format!(r"Software\Classes\AppUserModelId\{SENDER}");
+    let links = format!(r"Software\Classes\{SENDER}");
+    let open = format!(r"{links}\shell\open\command");
+    for (key, name, value) in [
+        (&sender, "DisplayName", "AgentDesk"),
+        (&sender, "IconUri", icon.trim_start_matches(r"\\?\")),
+        (&links, "", "URL:AgentDesk"),
+        (&links, "URL Protocol", ""),
+        (&open, "", command),
     ] {
         let value = HSTRING::from(value);
         let bytes = (value.len() + 1) * 2;
-        let name = HSTRING::from(name);
+        let (key, name) = (HSTRING::from(key), HSTRING::from(name));
         unsafe {
             let data = Some(value.as_ptr().cast());
             RegSetKeyValueW(HKEY_CURRENT_USER, &key, &name, REG_SZ.0, data, bytes as u32).ok()?;
@@ -570,20 +603,19 @@ pub fn start(app: &AppHandle) {
     let Some(inbox) = notify.take_inbox() else {
         return;
     };
-    let _ = notify.app.set(app.clone());
+    let command = app.state::<Startup>().command();
     thread::spawn(move || {
-        if notify.log.is_none() {
-            if let Err(e) = register(&notify.file.with_file_name("agentdesk.png")) {
-                eprintln!("{e}");
-            }
-            // Nobody is left to answer clicks on those of the last run.
+        if !notify.testing() {
+            let icon = notify.file.with_file_name("agentdesk.png");
+            let command = command.map_err(Into::into);
+            report(command.and_then(|command| register(&icon, &command)));
+            // It is not known any more what those of the last run were about.
             if let Ok(history) = ToastNotificationManager::History() {
                 let _ = history.ClearWithId(&SENDER.into());
             }
         }
-        let mut toaster = Toaster::new(notify);
         for news in inbox {
-            toaster.deliver(news);
+            notify.deliver(news);
         }
     });
 }
@@ -666,7 +698,7 @@ pub fn notify_test(notify: tauri::State<'_, Arc<Notify>>) -> Result<(), String> 
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use agentdesk_ledger::{
         Tool,
@@ -681,7 +713,7 @@ mod tests {
         time.unwrap()
     }
 
-    fn task(state: State) -> Task {
+    pub fn task(state: State) -> Task {
         Task {
             tool: Tool::Codex,
             id: Some("0199-ab".into()),
@@ -697,14 +729,41 @@ mod tests {
             seen: at(15, 14, 0),
             failure: None,
             resets: None,
+            steps: Vec::new(),
+            act: None,
+            changed: 0,
             models: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_other_app_hears_why_a_session_stopped() {
+        let now = at(15, 14, 37);
+        let says = |task: Task| trouble(&task, now);
+        let failed = |failure, resets| Task {
+            failure,
+            resets,
+            ..task(State::Failed)
+        };
+        let quota = failed(Some(Failure::Quota), Some(at(16, 9, 30)));
+        let words = "额度已用完，12 月 16 日 09:30 重置";
+        assert_eq!(says(quota).as_deref(), Some(words));
+        for unknown in [None, Some(Failure::Other)] {
+            assert_eq!(says(failed(unknown, None)).as_deref(), Some("本轮失败"));
+        }
+        let words = "可能已中断，37 分钟没有新记录";
+        assert_eq!(says(task(State::Stalled)).as_deref(), Some(words));
+        let words = "本轮被中断";
+        assert_eq!(says(task(State::Interrupted)).as_deref(), Some(words));
+        for state in [State::Running, State::Asking, State::Finished] {
+            assert_eq!(says(task(state)), None);
         }
     }
 
     fn alert(task: Task) -> Alert {
         Alert {
             at: at(15, 14, 0),
-            about: About::Task(task),
+            about: About::Task(Box::new(task)),
         }
     }
 
@@ -726,7 +785,7 @@ mod tests {
         low(Tool::Codex, minutes, left, Some(resets))
     }
 
-    /// What Windows will read from it: the texts and the link.
+    /// What Windows will read from it: the texts, and which one a click is about.
     fn read(alert: &Alert) -> (Vec<String>, String) {
         let xml = Toast::of(alert).xml(Sound::Mail);
         let doc = XmlDocument::new().unwrap();
@@ -743,10 +802,14 @@ mod tests {
             src.InnerText().unwrap(),
             "ms-winsoundevent:Notification.Mail"
         );
-        (
-            texts,
-            root.GetAttribute(&"launch".into()).unwrap().to_string(),
-        )
+        let says = |name: &str| root.GetAttribute(&name.into()).unwrap().to_string();
+        assert_eq!(says("activationType"), "protocol");
+        let link = says("launch");
+        let ours = link
+            .strip_prefix(SENDER)
+            .is_some_and(|l| l.starts_with(':'));
+        assert!(ours && !xml.contains("codex:"), "{xml}");
+        (texts, from_link(&link))
     }
 
     #[test]
@@ -758,12 +821,16 @@ mod tests {
         assert!(first.enabled && first.attention && first.finished && first.quota);
         assert_eq!((first.sound, first.quiet), (Sound::Default, Quiet::Off));
         assert!(!first.names, "names tell what a conversation is about");
+        assert_eq!(first.away, 10);
 
         let notify = Notify::load(data.path(), true);
         notify.change(Edit::Sound(Sound::Mail)).unwrap();
         notify.change(Edit::Names(true)).unwrap();
         assert!(notify.names());
         assert_eq!((load().sound, load().names), (Sound::Mail, true));
+        assert_eq!(notify.away(), Some(TimeDelta::minutes(10)));
+        notify.change(Edit::Away(0)).unwrap();
+        assert_eq!((notify.away(), load().away), (None, 0));
 
         let file = data.path().join("notify.json");
         fs::write(&file, r#"{"finished":false}"#).unwrap();
@@ -894,16 +961,9 @@ mod tests {
             tool: Tool::Claude,
             ..task(state)
         };
-        // Its app has no links to a session. A click is answered here instead.
         assert_eq!(
-            read(&alert(claude(State::Approval))),
-            (
-                vec![
-                    "desk · 等你批准".to_owned(),
-                    "Claude Code · 09:05 开始的会话".to_owned()
-                ],
-                String::new()
-            )
+            read(&alert(claude(State::Approval))).0,
+            ["desk · 等你批准", "Claude Code · 09:05 开始的会话"]
         );
         let limit = |resets| {
             let failed = Task {
@@ -920,32 +980,53 @@ mod tests {
     }
 
     #[test]
-    fn odd_text_from_a_log_neither_breaks_a_toast_nor_gets_into_its_link() {
+    fn odd_text_from_a_log_does_not_break_a_toast() {
         let odd = Task {
             project: Some("D:/work/a<b>&\"c\"\u{1}\u{ffff}".into()),
             name: Some("</text><audio/>]]>".into()),
             ..task(State::Asking)
         };
-        let (texts, link) = read(&alert(odd.clone()));
+        let (texts, tag) = read(&alert(odd.clone()));
         assert_eq!(texts[0], "a<b>&\"c\" · 等你回答");
         assert_eq!(texts[1], "Codex · </text><audio/>]]>");
-        assert_eq!(link, "codex://threads/0199-ab");
-        for id in ["../x", "a b", "a?b=c", "", &"a".repeat(65)] {
-            let id = Some(id.to_owned());
-            assert_eq!(read(&alert(Task { id, ..odd.clone() })).1, "");
+        assert_eq!(tag, "0199-ab");
+        for link in ["", "0199-ab", ":", "dev.agentdesk.desktop:\"<&>"] {
+            assert_eq!(from_link(link), "", "{link}");
         }
-        // Other clients have no links of their own.
-        let client = Client::Cli;
-        assert_eq!(read(&alert(Task { client, ..odd })).1, "");
+        for (id, tag) in [("../x", "x"), ("a\" b", "ab"), ("<a&b>", "ab")] {
+            let id = Some(id.to_owned());
+            assert_eq!(read(&alert(Task { id, ..odd.clone() })).1, tag);
+        }
+    }
+
+    #[test]
+    fn a_click_leads_to_its_session_once() {
+        let data = tempfile::tempdir().unwrap();
+        let notify = Notify::load(data.path(), true);
+        let up = || {
+            let mut up: Vec<_> = notify.shown.lock().unwrap().keys().cloned().collect();
+            up.sort();
+            up
+        };
+        let alerts = vec![alert(task(State::Asking)), quota(300, 20., at(15, 15, 0))];
+        let settled = Vec::new();
+        notify.deliver(News { alerts, settled });
+        notify.show(&Toast::test(), Sound::Off).unwrap();
+        assert_eq!(up(), ["0199-ab", "quota-codex", "test"]);
+        let leads = |tag| notify.clicked(tag).and_then(|task| task.id);
+        assert_eq!(leads("0199-ab").as_deref(), Some("0199-ab"));
+        for other in ["0199-ab", "unknown", "", "test"] {
+            assert_eq!(leads(other), None, "{other}");
+        }
+        assert_eq!(up(), ["quota-codex"]);
     }
 
     #[test]
     fn a_session_has_one_toast_and_it_leaves_once_out_of_date() {
         let data = tempfile::tempdir().unwrap();
         let notify = Notify::load(data.path(), true);
-        let mut toaster = Toaster::new(notify.clone());
-        let mut deliver = |alerts: Vec<Alert>, settled: &[&str]| {
-            toaster.deliver(News {
+        let deliver = |alerts: Vec<Alert>, settled: &[&str]| {
+            notify.deliver(News {
                 alerts,
                 settled: settled.iter().map(|id| id.to_string()).collect(),
             });
@@ -977,7 +1058,7 @@ mod tests {
     fn windows_shows_a_toast_keeps_it_and_takes_it_back() {
         let data = tempfile::tempdir().unwrap();
         let notify = Notify::load(data.path(), false);
-        register(&data.path().join("agentdesk.png")).unwrap();
+        register(&data.path().join("agentdesk.png"), "").unwrap();
         let kept = || {
             thread::sleep(std::time::Duration::from_secs(1));
             let history = ToastNotificationManager::History().unwrap();
@@ -994,10 +1075,12 @@ mod tests {
         let later = kept();
         let taken = notify.withdraw("test");
         let gone = kept();
-        let key = format!(r"HKCU\Software\Classes\AppUserModelId\{SENDER}");
-        let _ = std::process::Command::new("reg")
-            .args(["delete", &key, "/f"])
-            .output();
+        for place in ["", r"AppUserModelId\"] {
+            let key = format!(r"HKCU\Software\Classes\{place}{SENDER}");
+            let _ = std::process::Command::new("reg")
+                .args(["delete", &key, "/f"])
+                .output();
+        }
         println!("{shown:?} {first:?} {again:?} {replaced:?} {later:?} {taken:?} {gone:?}");
         assert!(shown.is_ok() && again.is_ok() && taken.is_ok() && !blocked);
         assert_eq!([first, replaced, later], [["test"]; 3]);

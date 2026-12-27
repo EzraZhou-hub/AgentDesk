@@ -1,5 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod app;
+mod away;
+mod handover;
 mod island;
 mod jump;
 mod notify;
@@ -32,6 +34,14 @@ fn restore(app: &tauri::AppHandle) {
     }
 }
 
+/// Go where a click on a notification leads, or else to the main window.
+fn answer(app: &tauri::AppHandle, tag: &str) {
+    match app.state::<Arc<notify::Notify>>().clicked(tag) {
+        Some(task) => drop(jump::follow(app, &task, true)),
+        None => restore(app),
+    }
+}
+
 /// Replace a settings file at once, so that no crash leaves half of it.
 fn store(file: &Path, settings: &impl serde::Serialize) -> io::Result<()> {
     let temp = file.with_extension("json.tmp");
@@ -40,8 +50,9 @@ fn store(file: &Path, settings: &impl serde::Serialize) -> io::Result<()> {
 }
 
 /// Take the data folder until the app quits. Another copy would put a second
-/// island on top of the first, so it asks the running one to show itself.
-fn claim(data: &Path, background: bool) -> io::Result<Option<fs::File>> {
+/// island on top of the first, so it asks the running one to show itself, or
+/// passes on which notification was clicked.
+fn claim(data: &Path, background: bool, clicked: &str) -> io::Result<Option<fs::File>> {
     let lock = fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -59,12 +70,23 @@ fn claim(data: &Path, background: bool) -> io::Result<Option<fs::File>> {
             use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
-        fs::write(signal, "")?;
+        // In one piece, because the other one may be looking.
+        let temp = data.join("show.tmp");
+        fs::write(&temp, clicked)?;
+        fs::rename(temp, signal)?;
         return Ok(None);
     }
     // One that came while the last copy was quitting.
     let _ = fs::remove_file(signal);
     Ok(Some(lock))
+}
+
+/// What another copy has passed on since the last look.
+fn asked(data: &Path) -> Option<String> {
+    let signal = data.join("show");
+    let clicked = fs::read_to_string(&signal).ok()?;
+    fs::remove_file(signal).ok()?;
+    Some(clicked)
 }
 
 fn install_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
@@ -145,6 +167,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut skip_scan = false;
     let mut ui_test = false;
     let mut background = false;
+    let mut clicked = String::new();
     while let Some(arg) = args.next() {
         if arg == "--data-dir" {
             data = Some(PathBuf::from(args.next().ok_or("缺少数据目录")?));
@@ -156,6 +179,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             // Only jump.rs starts it like this.
             let log_or_pid = args.next().ok_or("缺少日志文件或进程号")?;
             return Ok(jump::report(&log_or_pid)?);
+        } else if arg == "--clicked" {
+            // Windows starts it like this for a link of ours. Whatever comes
+            // after that is not from Windows.
+            let link = args.next().unwrap_or_default();
+            clicked = notify::from_link(&link.to_string_lossy());
+            break;
         } else if arg == "--smoke-test" {
             smoke = true;
         } else if cfg!(debug_assertions) && arg == "--ui-test" {
@@ -198,12 +227,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let lock = if test {
         None
     } else {
-        claim(&data, background)?
+        claim(&data, background, &clicked)?
     };
     if lock.is_none() && !test {
         return Ok(());
     }
-    let signal = data.join("show");
+    let shared = data.clone();
     let notify = notify::Notify::load(&data, test);
     tauri::Builder::default()
         .manage(startup::Startup {
@@ -226,6 +255,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             island::island_open,
             island::island_hide,
             jump::jump,
+            handover::handover,
+            handover::handover_open,
+            handover::handover_copy,
             notify::notify_settings,
             notify::notify_test
         ])
@@ -272,8 +304,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     loop {
                         island::update(&handle);
                         notify::tick(&handle);
-                        if fs::remove_file(&signal).is_ok() {
-                            restore(&handle);
+                        if let Some(tag) = asked(&shared) {
+                            // To find a terminal can take seconds.
+                            let handle = handle.clone();
+                            std::thread::spawn(move || answer(&handle, &tag));
                         }
                         std::thread::sleep(Duration::from_millis(500));
                     }
@@ -302,13 +336,16 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let signal = data.path().join("show");
         fs::write(&signal, "").unwrap();
-        let first = claim(data.path(), false).unwrap();
-        assert!(first.is_some() && !signal.exists());
-        assert!(claim(data.path(), true).unwrap().is_none());
-        assert!(!signal.exists());
-        assert!(claim(data.path(), false).unwrap().is_none());
-        assert!(signal.exists());
+        let first = claim(data.path(), false, "").unwrap();
+        assert!(first.is_some() && asked(data.path()).is_none());
+        assert!(claim(data.path(), true, "").unwrap().is_none());
+        assert_eq!(asked(data.path()), None);
+        for clicked in ["", "0199-ab"] {
+            assert!(claim(data.path(), false, clicked).unwrap().is_none());
+            assert_eq!(asked(data.path()).as_deref(), Some(clicked));
+            assert_eq!(asked(data.path()), None);
+        }
         drop(first);
-        assert!(claim(data.path(), false).unwrap().is_some());
+        assert!(claim(data.path(), false, "").unwrap().is_some());
     }
 }

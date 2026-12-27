@@ -1,12 +1,13 @@
 //! The floating island: one line above other windows that opens into a card.
 //! Its window is see-through and never changes size. The page draws and
 //! animates inside it, and clicks beside the drawn shape reach what is behind.
+use crate::notify::Notify;
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     thread::{self, sleep},
@@ -44,7 +45,7 @@ pub const NAME: &str = "island";
 /// Size of the window in CSS pixels, as in Island.tsx. Wide enough to open the
 /// card of a strip in a corner of the screen.
 const WIDTH: f64 = 800.;
-const HEIGHT: f64 = 480.;
+const HEIGHT: f64 = 600.;
 /// Height of the closed strip, as in island.css.
 const STRIP: f64 = 30.;
 
@@ -177,6 +178,16 @@ impl Screen {
             spot.y
         };
         (spot.x - self.px(WIDTH) / 2, y)
+    }
+
+    /// How far the card can open before it leaves the screen, in CSS pixels.
+    fn room(&self, spot: Spot, up: bool) -> f64 {
+        let room = if up {
+            spot.y + self.px(STRIP) - self.area.top
+        } else {
+            self.area.bottom - spot.y
+        };
+        f64::from(room) / self.scale
     }
 }
 
@@ -396,6 +407,10 @@ pub struct Place {
     /// Room on both sides of the middle of the strip, in CSS pixels.
     left: f64,
     right: f64,
+    /// Room for the card.
+    room: f64,
+    /// Whether anybody can see it. Tests keep it hidden and look all the same.
+    visible: bool,
 }
 
 /// Put the window where the strip belongs. The page asks once a second, so a
@@ -404,21 +419,22 @@ pub struct Place {
 pub fn island_place(
     window: WebviewWindow,
     island: State<'_, Island>,
+    notify: State<'_, Arc<Notify>>,
     idle: bool,
 ) -> Result<Place, String> {
     island.idle.store(idle, Relaxed);
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?;
     let (screen, spot) = island.locate();
     let up = screen.upwards(spot);
-    put(
-        window.hwnd().map_err(|e| e.to_string())?,
-        screen.corner(spot, up),
-    );
+    put(hwnd, screen.corner(spot, up));
     Ok(Place {
         settings: *island.settings.lock().unwrap(),
         docked: spot.y == screen.area.top,
         up,
         left: f64::from(spot.x - screen.area.left) / screen.scale,
         right: f64::from(screen.area.right - spot.x) / screen.scale,
+        room: screen.room(spot, up),
+        visible: notify.testing() || unsafe { IsWindowVisible(hwnd) }.as_bool(),
     })
 }
 
@@ -613,7 +629,7 @@ mod tests {
 
     #[test]
     fn the_card_opens_upwards_from_the_lower_half() {
-        for (scale, height, strip) in [(1., 480, 30), (1.25, 600, 38), (1.5, 720, 45)] {
+        for (scale, height, strip) in [(1., 600, 30), (1.25, 750, 38), (1.5, 900, 45)] {
             let main = screen(0, 0, 2560, 1600, scale);
             let half = main.px(WIDTH) / 2;
             let high = spot(700, 90);
@@ -624,5 +640,13 @@ mod tests {
             let (x, y) = main.corner(low, true);
             assert_eq!((x, y + height), (700 - half, 1400 + strip));
         }
+    }
+
+    #[test]
+    fn the_card_ends_where_the_screen_does() {
+        let small = screen(0, 100, 1920, 1000, 1.5);
+        assert_eq!(small.room(spot(700, 100), false), 600.);
+        assert_eq!(small.room(spot(700, 400), false), 400.);
+        assert_eq!(small.room(spot(700, 655), true), 400.);
     }
 }

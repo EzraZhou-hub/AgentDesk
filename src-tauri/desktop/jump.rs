@@ -67,15 +67,33 @@ pub fn link(id: &str) -> Option<String> {
     (plain && (1..=64).contains(&id.len())).then(|| format!("codex://threads/{id}"))
 }
 
-/// Whether anything on this computer opens such links. If nothing does,
-/// Windows would ask the user for an app.
-pub fn linked() -> bool {
+/// Whether anything on this computer opens the links of an app. If nothing
+/// does, Windows would ask the user for one.
+pub fn linked(tool: Tool) -> bool {
     let (protocol, name) = (ASSOCF_IS_PROTOCOL, ASSOCSTR_FRIENDLYAPPNAME);
+    let scheme = match tool {
+        Tool::Codex => w!("codex"),
+        Tool::Claude => w!("claude"),
+    };
     let mut length = 0;
-    unsafe { AssocQueryStringW(protocol, name, w!("codex"), None, None, &mut length) }.is_ok()
+    unsafe { AssocQueryStringW(protocol, name, scheme, None, None, &mut length) }.is_ok()
 }
 
-fn open(link: &str) -> Result<(), String> {
+fn name(tool: Tool) -> &'static str {
+    match tool {
+        Tool::Codex => "Codex",
+        Tool::Claude => "Claude",
+    }
+}
+
+/// Why nothing leads to an app. Only the user opens one. Windows would start it
+/// for a link.
+pub fn closed(tool: Tool) -> String {
+    format!("{} 还没打开，先手动打开它。", name(tool))
+}
+
+/// Follow a link into an app that is open.
+pub fn open(link: &str, tool: Tool) -> Result<(), String> {
     let link = HSTRING::from(link);
     let opened = thread::spawn(move || {
         let _apartment = Apartment::enter()?;
@@ -96,7 +114,7 @@ fn open(link: &str) -> Result<(), String> {
     });
     match opened.join() {
         Ok(Ok(())) => Ok(()),
-        _ => Err("没能打开 Codex 桌面版。".into()),
+        _ => Err(format!("没能转到 {} 桌面版。", name(tool))),
     }
 }
 
@@ -150,13 +168,19 @@ pub fn image(pid: u32) -> Option<String> {
 }
 
 /// Whether a program is the desktop app of a tool. The commands have the same
-/// name, but are kept in other places.
+/// name, but are kept in other places, one of them inside the app.
 pub fn is_app(tool: Tool, image: &str) -> bool {
     let places: &[&str] = match tool {
         Tool::Codex => &[r"\WindowsApps\OpenAI.Codex_"],
         Tool::Claude => &[r"\WindowsApps\Claude_", r"\AnthropicClaude\"],
     };
-    places.iter().any(|place| image.contains(place))
+    places.iter().any(|place| image.contains(place)) && !image.contains(r"\resources\")
+}
+
+/// Whether the desktop app of a tool is open: it has a window, which may be
+/// minimized. An icon in the tray alone is not enough.
+pub fn is_open(tool: Tool) -> bool {
+    window_of(|image| is_app(tool, image)).is_some()
 }
 
 /// The frontmost window of a program, going by where it runs.
@@ -344,16 +368,16 @@ fn choose(found: &Found) -> Result<isize, String> {
 fn go(notify: &Notify, task: &Task) -> Result<(), String> {
     let id = task.id.as_deref();
     let id = id.ok_or("它所属的会话已经不在列表中。")?;
+    if task.client == Client::Desktop && !notify.is_open(task.tool) {
+        return Err(closed(task.tool));
+    }
     let window = match (task.client, task.tool) {
         (Client::Desktop, Tool::Codex) => {
             let link = link(id).ok_or("会话标识不是 Codex 的格式。")?;
             if notify.note(json!({"open": link})) {
                 return Ok(());
             }
-            if !linked() {
-                return Err("这台电脑上没有可以打开会话的 Codex 桌面版。".into());
-            }
-            return open(&link);
+            return open(&link, Tool::Codex);
         }
         // It has no link that leads to a session, so its window has to do.
         (Client::Desktop, Tool::Claude) => {
@@ -361,7 +385,7 @@ fn go(notify: &Notify, task: &Task) -> Result<(), String> {
                 return Ok(());
             }
             let window = window_of(|image| is_app(Tool::Claude, image));
-            window.ok_or("没有找到 Claude 桌面版的窗口。")?
+            window.ok_or_else(|| closed(Tool::Claude))?
         }
         (Client::Cli, Tool::Codex) => {
             let log = task.log.as_deref().ok_or("找不到它的日志。")?;
@@ -442,6 +466,9 @@ mod tests {
         ] {
             assert!(is_app(Tool::Claude, claude) && !is_app(Tool::Codex, claude));
         }
+        // It brings programs along that can run while it does not.
+        let inside = codex.replace("Codex.exe", r"resources\codex.exe");
+        assert!(!is_app(Tool::Codex, &inside), "{inside}");
         for command in [
             r"C:\Users\a\AppData\Local\Claude-Data\claude_pzs\claude-code\2.1.0\claude.exe",
             r"C:\Users\a\AppData\Roaming\Claude\claude-code\2.1.0\claude.exe",
@@ -606,6 +633,9 @@ mod tests {
             seen: now,
             failure: None,
             resets: None,
+            steps: Vec::new(),
+            act: None,
+            changed: 0,
             models: Vec::new(),
         };
         let done = |task: &Task| {
@@ -629,5 +659,14 @@ mod tests {
             };
             assert!(why(lost).contains("不在列表"));
         }
+        // Nobody but the user opens an app.
+        let noted = || std::fs::read_to_string(data.path().join("notices.jsonl")).unwrap();
+        let before = noted();
+        std::fs::write(data.path().join("closed"), "").unwrap();
+        for tool in [Tool::Codex, Tool::Claude] {
+            let shut = why(task(tool, Client::Desktop));
+            assert_eq!(shut, format!("{} 还没打开，先手动打开它。", name(tool)));
+        }
+        assert_eq!(noted(), before);
     }
 }

@@ -4,13 +4,14 @@ if ($env:USERNAME -ne 'WDAGUtilityAccount') { throw 'Requires Windows Sandbox' }
 $source = Join-Path $env:TEMP 'trial'
 Copy-Item -LiteralPath 'C:\Input' -Destination $source -Recurse
 $output = 'C:\Results'
-$setup = Join-Path $source 'AgentDesk-0.5.4-x64-Setup.exe'
+$setup = Join-Path $source 'AgentDesk-0.5.7-x64-Setup.exe'
 $desktop = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'AgentDesk.lnk'
 $install = Join-Path $env:LOCALAPPDATA 'Programs\AgentDesk'
 $profile = Join-Path $env:LOCALAPPDATA 'AgentDesk'
 $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'AgentDesk.lnk'
 $exe = Join-Path $install 'agentdesk.exe'
 $identity = 'HKCU:\Software\Classes\AppUserModelId\dev.agentdesk.desktop'
+$links = 'HKCU:\Software\Classes\dev.agentdesk.desktop'
 $log = Join-Path $output 'trial.log'
 function Assert-Trial($condition, $message) {
     if (!$condition) { throw $message }
@@ -33,6 +34,8 @@ try {
         Assert-Trial ((Get-FileHash $exe).Hash -eq (Get-Content "$source\binary.sha256")) 'installed app SHA256'
         Assert-Trial ((Test-Path "$install\README.txt") -and (Test-Path "$install\NOTICES.txt")) 'readme and notices'
         Assert-Trial ((Get-ItemProperty $identity).DisplayName -eq 'AgentDesk') 'notification sender registered'
+        $command = (Get-ItemProperty "$links\shell\open\command").'(default)'
+        Assert-Trial ($command -eq "`"$exe`" --clicked `"%1`"") 'a click on a notification starts the app'
         $shell = New-Object -ComObject WScript.Shell
         foreach ($path in @($link, $desktop)) {
             Assert-Trial (Test-Path -LiteralPath $path) "shortcut created $path"
@@ -57,14 +60,14 @@ try {
     } finally {
         $apps = @(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
             'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' |
-            Where-Object { $_.DisplayName -eq 'AgentDesk' -and $_.DisplayVersion -eq '0.5.4' })
+            Where-Object { $_.DisplayName -eq 'AgentDesk' -and $_.DisplayVersion -eq '0.5.7' })
         Assert-Trial ($apps.Count -eq 1) 'single installed version'
         $product = ([guid]$apps[0].PSChildName).ToString('B')
         $status = Invoke-TrialProcess 'msiexec.exe' "/x $product /qn /norestart /L*v $source\remove.log"
         Copy-Item -LiteralPath "$source\remove.log" -Destination $output
         Assert-Trial ($status -eq 0) "uninstall exit $status"
         Assert-Trial (!(Test-Path $install) -and !(Test-Path $link) -and !(Test-Path $desktop)) 'app folder and both shortcuts removed'
-        Assert-Trial (!(Test-Path $identity)) 'notification sender removed'
+        Assert-Trial (!(Test-Path $identity) -and !(Test-Path $links)) 'notification sender and its links removed'
         Assert-Trial (Test-Path "$profile\webview\EBWebView\Local State") 'user profile retained'
     }
     Add-Content -LiteralPath $log -Value 'trial-ok'

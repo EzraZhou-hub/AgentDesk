@@ -14,6 +14,10 @@
 11. 单击灵动岛卡片里的会话，检查是否回到对应的会话。如用命令行，分别在终端开着一个和几个标签页时单击，后者应打开详情并写明原因。
 12. 如使用 Claude Code，开始一轮对话，查看「实时监测」是否出现写着 Claude Code 的会话，提问、等待批准和结束时状态是否跟着变。在「用量概览」标题下方切换「全部」「Claude Code」「Codex」，后两项之和应等于全部，「全部」下的「每日用量」应有橙色和蓝色两条线。单击 Claude 桌面版的会话，应切换到 Claude 窗口。
 13. 如安装了 Claude 桌面版，右键点它在任务栏右下角的图标。只要离上次更新已满 5 分钟，把鼠标停在 Claude 卡片最下面的「额度剩余」上，更新时间应在几秒内变成现在。再打开 Claude 的用量页，把剩余比例和带「约」的重置时间与它对照。再看灵动岛，收起时应只写 Token，展开后两边的额度在最下面。
+14. 在 Claude Code 中开始一个步骤较多的任务，查看灵动岛和「实时监测」是否写出做到第几步，与 Claude 窗口里的清单对照。在设置里打开「显示会话名称和步骤」后，应能看到每一步写了什么。
+15. 让一个任务继续运行，离开电脑 10 分钟以上再回来。灵动岛应弹出摘要，查看离开的时长、会话的结果和用量是否符合，再从展开的卡片打开一次。
+16. 先不要打开另一边的桌面版。打开一个已经结束的会话的详情，交接的按钮应是灰的「先打开 Codex」或「先打开 Claude」，不能点。自己打开它之后一两秒，按钮应变成「交给 Codex」或「交给 Claude」。点它，看一遍要交过去的内容和草稿会被替换的提醒，再点「填到」。那边应出现填好内容和项目目录的新会话，没有自动发送。没有填好时用「复制全文」粘贴。
+17. 关掉 Codex 桌面版，单击它的一个会话，再单击它的一条通知。两次都应打开会话详情，写明 Codex 还没打开，Codex 也没有被启动。
 
 ## English
 
@@ -31,5 +35,9 @@
 11. Click a session on the island card and check that it leads to that session. With the command line, try it with one terminal tab and with several. In the second case the details should open and say why.
 12. If you use Claude Code, start a turn. Check that 实时监测 shows a session marked Claude Code and that its state follows when it asks something, waits for an approval or ends. Switch between 全部, Claude Code and Codex below the title of 用量概览. The last two should add up to the first, and with 全部 the chart 每日用量 should have an orange and a blue line. Click a session of the Claude app and check that its window comes to the front.
 13. If you have the Claude desktop app, right-click its icon at the right end of the taskbar. If the last update was at least five minutes ago, rest the pointer on 额度剩余 at the bottom of the Claude card. The time of the update should become the current time within seconds. Then open the usage page of Claude and compare the quota left and the reset times marked 约 with it. The line of the island should only have tokens, and its card should list both quotas at the bottom.
+14. Start a task with several steps in Claude Code. Check that the island and 实时监测 say which step it is at, and compare it with the list in the window of Claude. Turn on 显示会话名称和步骤 in the settings and check that you can read the steps.
+15. Let a task run, leave the computer for more than 10 minutes and come back. The island should show a summary. Check the time, how the sessions came out and the tokens, then open it once more from the card of the island.
+16. Keep the other app closed and open the details of a session that has ended. The button should be gray, say 先打开 Codex or 先打开 Claude and do nothing. Open the app yourself: a second or two later the button should say 交给 Codex or 交给 Claude. Choose it, read the text and the note that an unsent draft will be replaced, then press 填到. A new session with the text and the project folder should appear there, and nothing should be sent by itself. If nothing is filled in, use 复制全文 and paste it.
+17. Close the Codex app and click one of its sessions, then one of its notifications. Both times the session details should open and say that Codex is not open, and Codex should not start.
 
 [匿名反馈 / Feedback](feedback.md)

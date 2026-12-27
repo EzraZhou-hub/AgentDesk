@@ -1,15 +1,15 @@
-use crate::notify::Notify;
+use crate::{away::Watch, notify::Notify};
 use agentdesk_ledger::{
     Query, Status, Tool,
     alerts::{Alert, Alerts, News},
-    live::{State as Doing, Task},
+    live::{Past, State as Doing, Task},
     query,
 };
 use agentdesk_scanner::{
     Cancel,
     live::{self, Monitor, Plan},
 };
-use chrono::{DateTime, Local, NaiveDate};
+use chrono::{DateTime, Local, NaiveDate, TimeDelta};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sources::Sources;
@@ -46,8 +46,12 @@ struct Shot {
     view: live::View,
     /// Tools whose logs cannot be read right now. What was known stays in view.
     offline: Vec<Tool>,
+    /// Tools whose app is on this computer, but not open.
+    closed: Vec<Tool>,
     /// Those of the last moments.
     alerts: Vec<Alert>,
+    /// What happened while nobody was there, if somebody has just come back.
+    away: Option<Past>,
 }
 
 #[derive(Default)]
@@ -74,7 +78,10 @@ impl Desk {
         // Those that wait come with an alert. From then on it is up to the
         // page, which knows whether the user has been there already.
         let mut tasks = shot.view.live.tasks.iter();
-        !shot.alerts.is_empty() || tasks.any(|t| t.state == Doing::Running)
+        let back = shot.away.as_ref().map(|away| Local::now() - away.to);
+        !shot.alerts.is_empty()
+            || back.is_some_and(|since| since < TimeDelta::seconds(20))
+            || tasks.any(|t| t.state == Doing::Running)
     }
 
     /// By its id, or by its log if it has none, as in sessions.ts.
@@ -83,7 +90,8 @@ impl Desk {
         let Some(Ok(Some(shot))) = &latest.result else {
             return None;
         };
-        let mut tasks = shot.view.live.tasks.iter();
+        let away = shot.away.iter().flat_map(|away| &away.tasks);
+        let mut tasks = shot.view.live.tasks.iter().chain(away.map(|did| &did.task));
         let same = |t: &&Task| match (&t.id, &t.log) {
             (Some(id), _) => id == key,
             (None, Some(log)) => log.to_string_lossy() == key,
@@ -107,15 +115,19 @@ impl Desk {
             .name("live".into())
             .spawn(move || {
                 let mut watched = Vec::new();
+                let mut away = Watch::default();
                 while let Some(connected) = connected.upgrade() {
                     let sources = connected.lock().unwrap().clone();
                     let roots = roots(&sources);
                     let open = |root: &Root| open(&sources, root, sources::plan_files);
-                    let look = watch(&mut watched, &roots, open, notify.names(), Local::now());
+                    let now = Local::now();
+                    away.look(notify.input(now), notify.away());
+                    let look = watch(&mut watched, &roots, open, notify.names(), &away, now);
                     drop(sources);
                     let result = match look {
-                        Ok(Some((shot, news))) => {
+                        Ok(Some((mut shot, news))) => {
                             notify.tell(news);
+                            shot.closed = notify.closed();
                             Ok(Some(shot))
                         }
                         Ok(None) => Ok(None),
@@ -232,6 +244,7 @@ fn watch(
     roots: &[Root],
     open: impl Fn(&Root) -> io::Result<Monitor>,
     names: bool,
+    away: &Watch,
     now: DateTime<Local>,
 ) -> io::Result<Option<(Shot, News)>> {
     watched.retain(|w| roots.iter().any(|root| w.follows(root)));
@@ -251,6 +264,7 @@ fn watch(
         };
         let polled = looked.and_then(|w| {
             w.monitor.show_names(names);
+            w.monitor.remember(away.left(now));
             w.monitor.poll(now)
         });
         if let Err(e) = polled {
@@ -263,6 +277,7 @@ fn watch(
     }
     let monitors: Vec<_> = watched.iter().map(|w| &w.monitor).collect();
     let view = live::view(&monitors, now);
+    let past = away.over(now).map(|span| live::away(&monitors, span, now));
     let mut news = News::default();
     for w in watched.iter_mut() {
         let tool = w.monitor.tool();
@@ -282,7 +297,9 @@ fn watch(
     let shot = Shot {
         view,
         offline,
+        closed: Vec::new(),
         alerts,
+        away: past.filter(|past| !past.tasks.is_empty()),
     };
     Ok(Some((shot, news)))
 }
@@ -425,7 +442,7 @@ mod tests {
                 let places = vec![file.clone()];
                 open(&sources, root, move || places.clone())
             };
-            let look = watch(&mut watched, &roots, open, false, now);
+            let look = watch(&mut watched, &roots, open, false, &Watch::default(), now);
             let (shot, news) = look.unwrap().unwrap();
             let quotas = shot.view.quotas.iter();
             let left: Vec<_> = quotas.map(|q| (q.tool, q.windows[0].left)).collect();
@@ -593,7 +610,7 @@ mod tests {
         let mut watched = Vec::new();
         let mut look = |roots: &[&Root]| {
             let roots: Vec<Root> = roots.iter().copied().cloned().collect();
-            let look = watch(&mut watched, &roots, plain, false, now).ok()?;
+            let look = watch(&mut watched, &roots, plain, false, &Watch::default(), now).ok()?;
             Some(look.map(|(shot, _)| (shot.view.live.today.total, shot.offline)))
         };
         let sees = |tokens, offline: &[Tool]| Some(Some((tokens, offline.to_vec())));
@@ -653,7 +670,7 @@ mod tests {
         let mut watched = Vec::new();
         let mut look = |roots: &[&Root]| {
             let roots: Vec<Root> = roots.iter().copied().cloned().collect();
-            let look = watch(&mut watched, &roots, plain, false, now);
+            let look = watch(&mut watched, &roots, plain, false, &Watch::default(), now);
             let (shot, news) = look.unwrap().unwrap();
             assert_eq!(shot.alerts.len(), news.alerts.len());
             let mut told: Vec<_> = news
@@ -681,6 +698,55 @@ mod tests {
             &[(8, prompt.clone()), (0, answer("msg_2"))],
         );
         assert_eq!(look(&[&codex, &claude]), ["claude", "codex"]);
+    }
+
+    #[test]
+    fn what_happened_while_nobody_was_there_is_summed_up() {
+        let base = tempfile::tempdir().unwrap();
+        let (dir, idle) = (base.path().join("sessions"), base.path().join("idle"));
+        std::fs::create_dir(&dir).unwrap();
+        let now = Local::now();
+        let row = |minutes, kind: &str, payload: Value| {
+            let time = (now - TimeDelta::minutes(minutes)).to_rfc3339();
+            json!({"timestamp": time, "type": kind, "payload": payload}).to_string() + "\n"
+        };
+        let event = |minutes, payload| row(minutes, "event_msg", payload);
+        let usage = json!({"input_tokens": 100, "output_tokens": 0});
+        let info = json!({"total_token_usage": usage, "last_token_usage": usage});
+        let rows = [
+            row(50, "session_meta", json!({"id": "a"})),
+            event(45, json!({"type": "task_started", "turn_id": "t"})),
+            event(38, json!({"type": "token_count", "info": info})),
+            event(35, json!({"type": "task_complete", "turn_id": "t"})),
+        ];
+        std::fs::write(dir.join("a.jsonl"), rows.concat()).unwrap();
+        let roots = [(Tool::Codex, dir)];
+        let mut watched = Vec::new();
+        let mut look = |away: &Watch| {
+            let look = watch(&mut watched, &roots, plain, false, away, now);
+            look.unwrap().unwrap().0
+        };
+        let mut away = Watch::default();
+        let mut input = |seconds| {
+            let input = crate::away::pretended(&idle, now + TimeDelta::seconds(seconds));
+            away.look(input, Some(TimeDelta::minutes(10)));
+            look(&away)
+        };
+        assert!(input(0).away.is_none());
+        std::fs::write(&idle, "2520").unwrap();
+        assert!(input(1).away.is_none(), "nobody is back yet");
+        std::fs::remove_file(&idle).unwrap();
+        let shot = input(2);
+        let past = shot.away.as_ref().unwrap();
+        assert_eq!((past.to - past.from).num_minutes(), 42);
+        let did = &past.tasks[0];
+        assert_eq!((did.task.state, did.used.total), (Doing::Finished, 100));
+        assert!(shot.view.live.tasks.is_empty(), "it ended 35 minutes ago");
+        // The page gets both, and a row of the summary leads somewhere.
+        let seen = serde_json::to_value(&shot).unwrap();
+        assert_eq!(seen["away"]["tasks"][0]["id"], "a");
+        assert_eq!(seen["away"]["tasks"][0]["used"]["total"], 100);
+        assert_eq!(seen["away"]["used"]["total"], 100);
     }
 
     #[test]

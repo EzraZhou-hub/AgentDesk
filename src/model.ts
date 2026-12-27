@@ -135,6 +135,9 @@ export type LiveModel = {
   last: Counts | null;
   context: number | null;
 };
+/** One of the steps that a session lists itself. What it says is only there if the user wants to see it. */
+export type Step = { stage: 'pending' | 'doing' | 'done'; text: string | null };
+export type Action = 'command' | 'edit' | 'read' | 'web' | 'browser' | 'agent' | 'other';
 /** One session. The first model is its own, the others are those of its helpers. */
 export type Task = {
   tool: Tool;
@@ -152,6 +155,12 @@ export type Task = {
   failure: 'quota' | 'context' | 'network' | 'login' | 'busy' | 'other' | null;
   /** When the limit is lifted that it failed for. */
   resets: string | null;
+  /** Its list, if it kept one in this turn. */
+  steps: Step[];
+  /** The call that it waits for. */
+  act: { action: Action; since: string } | null;
+  /** Files of the project that were changed in this turn, as far as the log says. */
+  changed: number;
   models: LiveModel[];
 };
 /** One subscription window. `left` is unknown once it has reset. Claude's reset times are worked out. */
@@ -167,11 +176,15 @@ export type Quota = {
 };
 /** Something worth a word, about a session or about a subscription window. */
 export type Alert = { at: string; task?: Task; quota?: QuotaWindow & { tool: Tool } };
+/** What happened between the last input before an absence and the first one after it. */
+export type Away = { from: string; to: string; used: Totals; tasks: (Task & { used: Totals })[] };
 export type LiveView = {
   now: string;
   /** Those that are followed, and those of them whose logs cannot be read right now. */
   tools: Tool[];
   offline: Tool[];
+  /** Those whose app is on this computer, but not open. */
+  closed: Tool[];
   finished: number;
   unreadable: number;
   /** Only those that are known. */
@@ -182,6 +195,8 @@ export type LiveView = {
   tasks: Task[];
   /** Those of the last moments. */
   alerts: Alert[];
+  /** Only there if the user has come back not long ago. */
+  away: Away | null;
   chart: { tool: Tool; model: string | null; minutes: number[] }[];
   calls: { tool: Tool; time: string; project: string | null; model: string | null; usage: Counts }[];
 };

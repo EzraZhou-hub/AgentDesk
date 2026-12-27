@@ -1,5 +1,5 @@
 use agentdesk_ledger::{
-    live::{Client, Failure, Live, Session, State, current, stamp, summarize},
+    live::{Action, Client, Failure, Live, Session, Stage, State, current, past, stamp, summarize},
     quota::Age,
 };
 use chrono::{DateTime, Local, TimeDelta, TimeZone};
@@ -655,4 +655,107 @@ fn summaries_hold_no_message_text() {
     ));
     let text = serde_json::to_string(&summarize([&s], after(t, 2))).unwrap();
     assert!(text.contains("gpt-x") && !text.contains("secret-5967"));
+}
+
+#[test]
+fn a_plan_a_call_and_changed_files_tell_how_far_it_is() {
+    let t = at(15, 10, 0);
+    let mut s = Session::codex("a.jsonl".as_ref(), true);
+    s.apply(&row(t, "session_meta", json!({"id": "a", "cwd": DESK})));
+    start(&mut s, t, "t1", "gpt-x", "high");
+    let see = |s: &Session, seconds| summarize([s], after(t, seconds)).tasks.remove(0);
+    let steps = r#"[{"step":"look","status":"completed"},{"step":"build","status":"in_progress"}]"#;
+    let plan = format!(r#"{{"explanation":"x","plan":{steps}}}"#);
+    tool(&mut s, after(t, 1), "c1", "update_plan", &plan);
+    assert!(see(&s, 2).steps.is_empty() && see(&s, 2).act.is_none());
+    output(&mut s, after(t, 2), "c1", "Plan updated");
+    let found = see(&s, 3).steps;
+    assert_eq!(
+        found.iter().map(|s| s.stage).collect::<Vec<_>>(),
+        [Stage::Done, Stage::Doing]
+    );
+    assert_eq!(found[1].text.as_deref(), Some("build"));
+
+    let act = |s: &Session, seconds| {
+        let act = see(s, seconds).act;
+        act.map(|act| (act.action, (act.since - t).num_seconds()))
+    };
+    tool(
+        &mut s,
+        after(t, 10),
+        "c2",
+        "exec",
+        "await tools.exec_command({cmd: 'x'})",
+    );
+    assert_eq!(act(&s, 15), Some((Action::Command, 10)));
+    // It goes on in the background, and is waited for again and again.
+    output(&mut s, after(t, 20), "c2", "Script running");
+    assert_eq!(act(&s, 21), None);
+    for (call, from) in [("c3", 22), ("c4", 32)] {
+        tool(&mut s, after(t, from), call, "wait", r#"{"cell_id":"1"}"#);
+        assert_eq!(act(&s, from + 1), Some((Action::Command, 10)));
+        output(&mut s, after(t, from + 5), call, "Script running");
+    }
+    for (call, name, text, action) in [
+        ("d1", "exec", "tools.apply_patch(p)", Some(Action::Edit)),
+        ("d2", "exec", "await tools.web__run({})", Some(Action::Web)),
+        ("d3", "exec", "await eval(load('x'))", Some(Action::Command)),
+        ("d4", "view_image", "{}", Some(Action::Read)),
+        ("d5", "spawn_agent", "{}", Some(Action::Agent)),
+        ("d6", "request_user_input_async", "{}", None),
+    ] {
+        tool(&mut s, after(t, 50), call, name, text);
+        // Nothing here needs the user, who approves nothing.
+        assert_eq!(see(&s, 51).act.map(|act| act.action), action, "{name}");
+        output(&mut s, after(t, 52), call, "done");
+    }
+
+    let change = |status: &str| {
+        let changes = json!({r"D:\work\desk\a.rs": {"type": "update"},
+            "D:/work/desk/b.rs": {"type": "update", "move_path": r"D:\work\desk\c.rs"},
+            r"D:\other\d.rs": {"type": "add"}});
+        let item = json!({"type": "FileChange", "status": status, "changes": changes});
+        event(
+            after(t, 60),
+            json!({"type": "item_completed", "item": item}),
+        )
+    };
+    s.apply(&change("failed"));
+    assert_eq!(see(&s, 61).changed, 0);
+    s.apply(&change("completed"));
+    s.apply(&change("completed"));
+    assert_eq!(see(&s, 61).changed, 2);
+
+    tool(&mut s, after(t, 70), "c9", "exec", "x");
+    assert!(end(&mut s, after(t, 80), "turn_aborted", "t1"));
+    let task = see(&s, 81);
+    assert_eq!((task.act, task.steps.len(), task.changed), (None, 2, 2));
+    // The next turn starts over.
+    start(&mut s, after(t, 90), "t2", "gpt-x", "high");
+    let task = see(&s, 91);
+    assert_eq!((task.steps.len(), task.changed), (0, 0));
+}
+
+#[test]
+fn a_silence_that_began_before_someone_left_is_news_to_them() {
+    let t = at(15, 10, 0);
+    let mut s = open("a");
+    start(&mut s, t, "t1", "gpt-x", "high");
+    call(&mut s, after(t, 5), 100, 100);
+    let mut quiet = open("b");
+    start(&mut quiet, after(t, -3600), "t1", "gpt-x", "high");
+    // They left a minute later. By then nobody could know that it had stopped.
+    let left = after(t, 65);
+    for back in [at(15, 11, 30), at(15, 13, 0), at(16, 9, 0)] {
+        let seen = past([&s, &quiet], (left, back), back);
+        let tasks = seen
+            .tasks
+            .iter()
+            .map(|did| (did.task.id.as_deref(), did.task.state));
+        assert_eq!(tasks.collect::<Vec<_>>(), [(Some("a"), State::Stalled)]);
+        assert_eq!(seen.used.total, 0);
+        assert!(s.active(back, Some(left)));
+    }
+    assert!(!s.active(at(16, 9, 0), None));
+    assert!(summarize([&s, &quiet], at(15, 13, 0)).tasks.is_empty());
 }

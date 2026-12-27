@@ -1,6 +1,9 @@
 use agentdesk_ledger::{
     Tool,
-    live::{Client, Doing, Failure, Live, Open, Program, Session, State, Task, summarize},
+    live::{
+        Action, Client, Doing, Failure, Live, Open, Program, Session, Stage, State, Task, past,
+        summarize,
+    },
     quota::claude::Answers,
 };
 use chrono::{DateTime, Local, TimeDelta, TimeZone};
@@ -90,8 +93,41 @@ impl Log {
     }
 
     fn uses(&mut self, time: Time, call: &str, name: &str) {
-        let block = json!({"type": "tool_use", "id": call, "name": name, "input": {}});
+        self.calls(time, call, name, json!({}));
+    }
+
+    fn calls(&mut self, time: Time, call: &str, name: &str, input: Value) {
+        let block = json!({"type": "tool_use", "id": call, "name": name, "input": input});
         assert!(!self.says(time, &format!("use_{call}"), "tool_use", block));
+    }
+
+    /// A call that comes back at once with these words, or with an error.
+    fn did(&mut self, time: Time, name: &str, input: Value, says: Result<&str, &str>) {
+        let call = format!("{name}-{time}-{input}");
+        self.calls(time, &call, name, input);
+        let block = json!({"type": "tool_result", "tool_use_id": call, "is_error": says.is_err(),
+            "content": [{"type": "text", "text": says.unwrap_or_else(|e| e)}]});
+        self.user(time, json!([block]));
+    }
+
+    fn plans(&mut self, time: Time, input: Value) {
+        self.did(
+            time,
+            "mcp__ccd_turn__update_plan",
+            input,
+            Ok("Plan updated."),
+        );
+    }
+
+    /// One letter for each step: open, at it or done.
+    fn steps(&self, now: Time) -> String {
+        let steps = self.task(now).steps.into_iter();
+        let letter = |step: agentdesk_ledger::live::Step| match step.stage {
+            Stage::Pending => 'o',
+            Stage::Doing => 'a',
+            Stage::Done => 'd',
+        };
+        steps.map(letter).collect()
     }
 
     /// Claude Code writes errors as if a model had said them.
@@ -365,7 +401,7 @@ fn the_registry_settles_what_the_log_leaves_open() {
 
     log.open(Doing::Busy, at(0, 0));
     assert_eq!(log.doing(at(200, 0)), running);
-    assert!(log.session.active(at(200, 0) + TimeDelta::days(1)));
+    assert!(log.session.active(at(200, 0) + TimeDelta::days(1), None));
     assert_eq!(log.task(at(1, 0)).pid, Some(7));
 
     log.open(Doing::Approval, at(1, 0));
@@ -656,4 +692,295 @@ fn answers_and_limits_are_handed_over() {
         assert_eq!(log.session.take_answers(), known);
         assert_eq!(log.task(at(20, 2)).resets, Some(at(90, 0)));
     }
+}
+
+fn plan(steps: &[(&str, &str)]) -> Value {
+    let item = |(text, status): &(&str, &str)| json!({"content": text, "status": status});
+    json!({"items": steps.iter().map(item).collect::<Vec<_>>(), "scope": "first_task"})
+}
+
+#[test]
+fn a_list_of_steps_is_followed_from_call_to_call() {
+    let mut log = Log::born("a", at(0, 0), true);
+    log.prompt(at(0, 0));
+    assert_eq!(log.steps(at(0, 1)), "");
+    let list = plan(&[
+        ("look", "completed"),
+        ("build", "in_progress"),
+        ("test", "pending"),
+        ("write", "pending"),
+        ("show", "pending"),
+    ]);
+    log.plans(at(0, 2), list.clone());
+    assert_eq!(log.steps(at(0, 3)), "daooo");
+    let texts: Vec<_> = log
+        .task(at(0, 3))
+        .steps
+        .into_iter()
+        .map(|s| s.text)
+        .collect();
+    let words = ["look", "build", "test", "write", "show"];
+    assert_eq!(texts, words.map(|word| Some(word.to_owned())));
+
+    log.plans(at(1, 0), json!({"advance": true}));
+    assert_eq!(log.steps(at(1, 1)), "ddaoo");
+    log.plans(at(1, 2), json!({"done": [3], "start": 5}));
+    assert_eq!(log.steps(at(1, 3)), "dddoa");
+    // The one that was left out is next.
+    log.plans(at(1, 4), json!({"advance": true}));
+    assert_eq!(log.steps(at(1, 5)), "dddad");
+    // Whatever makes no sense changes nothing.
+    log.plans(at(1, 6), json!({"done": [0, 9, "x"], "start": -1}));
+    assert_eq!(log.steps(at(1, 7)), "dddad");
+    // Neither does a call that failed, or one that has not come back.
+    log.did(at(1, 8), "mcp__ccd_turn__update_plan", list, Err("no"));
+    log.calls(at(1, 9), "late", "mcp__ccd_turn__update_plan", plan(&[]));
+    assert_eq!(log.steps(at(1, 10)), "dddad");
+    log.result(at(1, 11), "late");
+    assert_eq!(log.steps(at(1, 12)), "");
+
+    // The end of the work ends the last step, but none that never began.
+    log.plans(at(2, 0), plan(&[("a", "in_progress"), ("b", "pending")]));
+    log.did(
+        at(2, 1),
+        "mcp__ccd_turn__wrap_up",
+        json!({"recap": "x"}),
+        Ok(""),
+    );
+    log.answer(at(2, 2), "msg_1", "end_turn");
+    assert_eq!(log.steps(at(2, 3)), "do");
+}
+
+#[test]
+fn steps_only_count_unless_their_words_are_wanted() {
+    let secret = plan(&[("secret-5967", "in_progress"), ("secret-5967", "pending")]);
+    for (names, text) in [(false, None), (true, Some("secret-5967"))] {
+        let mut log = Log::born("a", at(0, 0), names);
+        log.prompt(at(0, 0));
+        log.plans(at(0, 1), secret.clone());
+        let task = log.task(at(0, 2));
+        assert_eq!(task.steps[1].text.as_deref(), text);
+        let view = serde_json::to_string(&log.view(at(0, 2))).unwrap();
+        assert_eq!(view.contains("secret-5967"), names);
+        assert!(view.contains(r#""stage":"doing""#));
+    }
+}
+
+#[test]
+fn a_list_is_about_the_turn_that_keeps_it() {
+    let mut log = Log::new("a");
+    log.prompt(at(0, 0));
+    log.plans(at(0, 1), plan(&[("a", "completed"), ("b", "in_progress")]));
+    log.answer(at(0, 2), "msg_1", "end_turn");
+    assert_eq!(log.steps(at(0, 3)), "da");
+    // It was waiting for something of its own, so it is still at it.
+    let note = "<task-notification>\n<task-id>b1</task-id>";
+    log.user(at(1, 0), json!(note));
+    assert_eq!(log.steps(at(1, 1)), "da");
+    // So it is when another session writes, or when the program takes up what
+    // was cut off.
+    let message = json!({"role": "user", "content": "note"});
+    let note = json!({"type": "user", "isMeta": true, "message": message});
+    log.answer(at(1, 2), "msg_2", "end_turn");
+    log.row(at(1, 10), note.clone());
+    log.uses(at(1, 11), "1", "Bash");
+    assert_eq!(log.steps(at(1, 12)), "da");
+    // A command comes from the user, whatever the program adds to it.
+    log.answer(at(1, 20), "msg_3", "end_turn");
+    log.user(at(1, 30), json!("<command-name>/review</command-name>"));
+    log.row(at(1, 31), note);
+    log.uses(at(1, 32), "2", "Bash");
+    assert_eq!(log.steps(at(1, 33)), "");
+    // The user may want something else now.
+    log.prompt(at(2, 0));
+    assert_eq!(log.steps(at(2, 1)), "");
+    log.plans(at(2, 2), json!({"advance": true}));
+    assert_eq!(log.steps(at(2, 3)), "dd");
+    log.prompt(at(3, 0));
+    // Nothing is left of a list that is done.
+    log.plans(at(3, 1), json!({"advance": true}));
+    assert_eq!(log.steps(at(3, 2)), "");
+}
+
+#[test]
+fn the_lists_of_the_command_line_are_read_as_well() {
+    let mut log = Log::born("a", at(0, 0), true);
+    log.prompt(at(0, 0));
+    let todo = |content: &str, status: &str| json!({"content": content, "status": status});
+    let todos = json!({"todos": [todo("a", "completed"), todo("b", "in_progress")]});
+    log.did(at(0, 1), "TodoWrite", todos, Ok("Todos have been modified"));
+    assert_eq!(log.steps(at(0, 2)), "da");
+
+    let mut log = Log::born("b", at(0, 0), true);
+    log.prompt(at(0, 0));
+    for (n, subject) in [(1, "a"), (2, "b"), (3, "c")] {
+        let input = json!({"subject": subject, "description": "x", "activeForm": "y"});
+        let says = format!("Task #{n} created successfully: {subject}");
+        log.did(at(0, n), "TaskCreate", input, Ok(&says));
+    }
+    let mut set = |second, id: &str, status: &str| {
+        let input = json!({"taskId": id, "status": status});
+        log.did(at(0, second), "TaskUpdate", input, Ok("Updated"));
+        log.steps(at(0, second))
+    };
+    assert_eq!(set(4, "1", "completed"), "doo");
+    assert_eq!(set(5, "3", "in_progress"), "doa");
+    assert_eq!(set(6, "2", "deleted"), "da");
+    assert_eq!(set(7, "9", "completed"), "da");
+    let texts = log
+        .task(at(0, 8))
+        .steps
+        .into_iter()
+        .map(|s| s.text.unwrap());
+    assert_eq!(texts.collect::<String>(), "ac");
+}
+
+#[test]
+fn an_open_call_says_what_the_session_is_at() {
+    let mut log = Log::new("a");
+    let act = |log: &Log, now| {
+        let act = log.task(now).act;
+        act.map(|act| (act.action, act.since))
+    };
+    log.prompt(at(0, 0));
+    assert_eq!(act(&log, at(0, 1)), None);
+    log.uses(at(0, 2), "c1", "Bash");
+    log.uses(at(0, 3), "c2", "Read");
+    // The longest says it.
+    assert_eq!(act(&log, at(0, 9)), Some((Action::Command, at(0, 2))));
+    log.result(at(0, 10), "c1");
+    assert_eq!(act(&log, at(0, 11)), Some((Action::Read, at(0, 3))));
+    log.result(at(0, 12), "c2");
+    assert_eq!(act(&log, at(0, 13)), None);
+    for (name, action) in [
+        ("PowerShell", Some(Action::Command)),
+        ("Write", Some(Action::Edit)),
+        ("WebFetch", Some(Action::Web)),
+        ("Agent", Some(Action::Agent)),
+        ("mcp__Claude_Browser__computer", Some(Action::Browser)),
+        ("mcp__playwright__click", Some(Action::Browser)),
+        ("mcp__docs__read", Some(Action::Other)),
+        ("Skill", Some(Action::Other)),
+        ("mcp__ccd_turn__wrap_up", None),
+        ("TodoWrite", None),
+    ] {
+        log.uses(at(1, 0), name, name);
+        assert_eq!(
+            act(&log, at(1, 1)).map(|(action, _)| action),
+            action,
+            "{name}"
+        );
+        log.result(at(1, 2), name);
+    }
+    // A question is the user's turn, and nothing goes on after an interrupt.
+    log.uses(at(2, 0), "c3", "AskUserQuestion");
+    assert_eq!(act(&log, at(2, 1)), None);
+    log.uses(at(2, 2), "c4", "Bash");
+    log.user(at(2, 3), json!("[Request interrupted by user]"));
+    assert_eq!(act(&log, at(2, 4)), None);
+}
+
+#[test]
+fn changed_files_count_once_and_only_those_of_the_project() {
+    let mut main = Log::new("a");
+    let edit = |log: &mut Log, time, file: &str, says| {
+        log.did(time, "Edit", json!({"file_path": file}), says);
+    };
+    main.prompt(at(0, 0));
+    edit(&mut main, at(0, 1), r"D:\work\desk\src\a.ts", Ok(""));
+    edit(&mut main, at(0, 2), "d:/Work/desk/src/A.ts", Ok(""));
+    edit(
+        &mut main,
+        at(0, 3),
+        r"D:\work\desk\src\b.ts",
+        Err("not found"),
+    );
+    edit(&mut main, at(0, 4), r"D:\work\desktop\c.ts", Ok(""));
+    edit(&mut main, at(0, 5), r"C:\Temp\d.ts", Ok(""));
+    assert_eq!(main.task(at(0, 6)).changed, 1);
+    let mut helper = Log::new("a/1");
+    helper.prompt(at(1, 0));
+    edit(&mut helper, at(1, 1), r"D:\work\desk\src\a.ts", Ok(""));
+    edit(&mut helper, at(1, 2), r"D:\work\desk\src\e.ts", Ok(""));
+    helper.answer(at(1, 3), "msg_h", "end_turn");
+    let mut other = Log::new("b");
+    other.prompt(at(1, 0));
+    edit(&mut other, at(1, 1), r"D:\work\desk\src\f.ts", Ok(""));
+    let changed = |main: &Log, now| {
+        let live = summarize([&main.session, &helper.session, &other.session], now);
+        let task = live
+            .tasks
+            .into_iter()
+            .find(|t| t.id.as_deref() == Some("a"));
+        task.unwrap().changed
+    };
+    assert_eq!(changed(&main, at(2, 0)), 2);
+    // What a helper did still counts when it has long been done.
+    main.uses(at(50, 0), "c", "Bash");
+    assert_eq!(changed(&main, at(50, 1)), 2);
+    main.prompt(at(60, 0));
+    assert_eq!(changed(&main, at(60, 1)), 0);
+}
+
+#[test]
+fn looking_back_finds_what_happened_and_what_it_took() {
+    let mut old = Log::new("old");
+    old.prompt(at(0, 0));
+    old.answer(at(5, 0), "msg_1", "end_turn");
+    let mut busy = Log::new("busy");
+    busy.prompt(at(8, 0));
+    busy.answer(at(9, 0), "msg_2", "tool_use");
+    // From here on nobody is there.
+    let (left, back) = (at(10, 0), at(100, 0));
+    busy.plans(at(12, 0), plan(&[("a", "completed"), ("b", "in_progress")]));
+    busy.answer(at(13, 0), "msg_3", "end_turn");
+    let mut helper = Log::new("busy/1");
+    helper.prompt(at(11, 0));
+    helper.answer(at(12, 30), "msg_h", "end_turn");
+    let mut asks = Log::new("asks");
+    asks.prompt(at(20, 0));
+    asks.uses(at(21, 0), "c", "AskUserQuestion");
+    // It had been waiting before.
+    let mut waits = Log::new("waits");
+    waits.prompt(at(1, 0));
+    waits.uses(at(2, 0), "c", "AskUserQuestion");
+    waits.open(Doing::Asking, at(2, 0));
+    let mut runs = Log::new("runs");
+    runs.prompt(at(99, 0));
+    let logs = [&old, &busy, &helper, &asks, &waits, &runs].map(|log| &log.session);
+
+    let now = at(100, 5);
+    let seen = past(logs, (left, back), now);
+    assert_eq!((seen.from, seen.to), (left, back));
+    let did: Vec<_> = seen
+        .tasks
+        .iter()
+        .map(|did| {
+            (
+                did.task.id.as_deref().unwrap(),
+                did.task.state,
+                did.used.total,
+            )
+        })
+        .collect();
+    assert_eq!(
+        did,
+        [
+            ("asks", State::Asking, 110),
+            ("runs", State::Running, 0),
+            // Two answers of its own and one of its helper.
+            ("busy", State::Finished, 330),
+        ]
+    );
+    assert_eq!(seen.used.total, 440);
+    assert_eq!(seen.tasks[2].task.steps.len(), 2);
+    // Without looking back it would have left the list by now.
+    let live = summarize(logs, now);
+    assert!(live.tasks.iter().all(|t| t.id.as_deref() != Some("busy")));
+    // Nothing that comes later is a part of it.
+    let mut more = Log::new("more");
+    more.prompt(at(100, 1));
+    more.answer(at(100, 2), "msg_9", "end_turn");
+    let later = past([&more.session, &old.session], (left, back), now);
+    assert_eq!((later.used.total, later.tasks.len()), (0, 0));
 }

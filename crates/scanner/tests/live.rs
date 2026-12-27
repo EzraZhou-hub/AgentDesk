@@ -1,9 +1,9 @@
 use agentdesk_ledger::{
     Tool,
-    live::State,
+    live::{Stage, State},
     quota::{Age, claude::Answers},
 };
-use agentdesk_scanner::live::{Monitor, Plan, View, view};
+use agentdesk_scanner::live::{Monitor, Plan, View, away, view};
 use chrono::{DateTime, Local, TimeDelta, TimeZone};
 use serde_json::{Value, json};
 use std::{
@@ -797,4 +797,83 @@ fn an_entry_without_a_status_leaves_it_to_the_log() {
     // That the process ended is clear without it.
     entry(born() - 1);
     assert_eq!(look(1), State::Interrupted);
+}
+
+#[test]
+fn a_night_away_is_remembered_until_someone_is_back() {
+    let at = |day, hour, minute| {
+        let time = Local.with_ymd_and_hms(2026, 12, day, hour, minute, 0);
+        time.unwrap()
+    };
+    let (left, back) = (at(15, 21, 0), at(16, 8, 30));
+    for remembers in [true, false] {
+        let mut case = Case::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut claude = Monitor::open(tmp.path(), Tool::Claude).unwrap();
+        let index = case.root.with_file_name("session_index.jsonl");
+        fs::write(index, "{\"id\": \"a.jsonl\", \"thread_name\": \"name\"}\n").unwrap();
+        case.monitor.show_names(true);
+        let mut look = |now| {
+            for monitor in [&mut case.monitor, &mut claude] {
+                monitor.remember(remembers.then_some(left));
+                monitor.poll(now).unwrap();
+            }
+            let past = away(&[&case.monitor, &claude], (left, back), now);
+            let tasks = past.tasks.into_iter();
+            let tasks: Vec<_> = tasks
+                .map(|did| (did.task.tool, did.task.name, did.used.total))
+                .collect();
+            (tasks, past.used.total)
+        };
+        assert_eq!(look(left), (vec![], 0));
+        let mut log = Codex::create(&case.root, "a.jsonl", at(15, 20, 0));
+        log.start("t1", "gpt-x");
+        log.call(5);
+        log.time = at(15, 21, 30);
+        log.call(100);
+        log.end("t1");
+        let other = Claude::create(tmp.path(), "b", at(15, 22, 0));
+        other.prompt();
+        other.answer("msg_1", "end_turn", 7);
+        let both = vec![
+            (Tool::Claude, None, 7),
+            (Tool::Codex, Some("name".to_owned()), 100),
+        ];
+        assert_eq!(look(at(15, 22, 1)), (both.clone(), 107));
+        // The next morning.
+        look(at(16, 3, 0));
+        let morning = look(back);
+        if remembers {
+            assert_eq!(morning, (both, 107));
+        } else {
+            assert_eq!(morning, (vec![], 0));
+        }
+        let today = view(&[&case.monitor, &claude], back).live;
+        assert_eq!((today.today.total, today.tasks.len()), (0, 0));
+    }
+}
+
+#[test]
+fn what_steps_say_is_read_only_when_asked_for() {
+    let mut case = Case::new();
+    let now = noon();
+    let mut log = Codex::create(&case.root, "a.jsonl", now);
+    log.start("t1", "gpt-x");
+    let plan = r#"{"plan":[{"step":"secret-5967","status":"in_progress"}]}"#;
+    let call = json!({"type": "function_call", "name": "update_plan", "call_id": "c",
+        "arguments": plan});
+    log.row("response_item", call);
+    log.row(
+        "response_item",
+        json!({"type": "function_call_output", "call_id": "c", "output": "ok"}),
+    );
+    for on in [false, true, false] {
+        case.monitor.show_names(on);
+        let view = case.look(now);
+        let steps = &view.live.tasks[0].steps;
+        assert_eq!((steps.len(), steps[0].stage), (1, Stage::Doing));
+        assert_eq!(steps[0].text.is_some(), on);
+        let text = serde_json::to_string(&view).unwrap();
+        assert_eq!(text.contains("secret-5967"), on);
+    }
 }

@@ -1,7 +1,7 @@
 //! What is worth a word when it changes, once and not again.
 use crate::{
     Tool,
-    live::{PATIENCE, QUIET, State, Task},
+    live::{State, Task},
     quota::{Age, Left, SAME_WINDOW, Shown},
 };
 use chrono::{DateTime, Local, TimeDelta};
@@ -20,7 +20,7 @@ const RECENT: TimeDelta = TimeDelta::seconds(20);
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum About {
-    Task(Task),
+    Task(Box<Task>),
     Quota(Low),
 }
 
@@ -102,9 +102,7 @@ fn color(left: f64) -> u8 {
 /// When a state worth a word began.
 fn began(task: &Task) -> Option<Time> {
     match task.state {
-        State::Approval if task.tool == Tool::Codex => Some(task.since + PATIENCE),
-        State::Stalled => Some(task.since + QUIET),
-        State::Approval | State::Asking | State::Failed => Some(task.since),
+        State::Approval | State::Asking | State::Failed | State::Stalled => Some(task.began()),
         State::Finished => {
             let started = task.started?;
             (task.since - started >= WORTHWHILE).then_some(task.since)
@@ -134,7 +132,7 @@ impl Alerts {
             if self.started && new && began(task).is_some_and(|t| now - t <= LATE) {
                 news.alerts.push(Alert {
                     at: now,
-                    about: About::Task(task.clone()),
+                    about: About::Task(Box::new(task.clone())),
                 });
             } else {
                 news.settled.push(id.clone());
@@ -216,6 +214,9 @@ mod tests {
             seen: since,
             failure: None,
             resets: None,
+            steps: Vec::new(),
+            act: None,
+            changed: 0,
             models: Vec::new(),
         }
     }

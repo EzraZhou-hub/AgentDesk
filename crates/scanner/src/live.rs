@@ -4,7 +4,7 @@ pub use crate::plan::Plan;
 use crate::{open_source, registry::Registry};
 use agentdesk_ledger::{
     Tool, discover,
-    live::{Live, Session, current, stamp, summarize},
+    live::{Live, Past, Session, Task, needed, past, stamp, summarize},
     quota::{Quota, Shown},
 };
 use chrono::{DateTime, Local};
@@ -104,6 +104,8 @@ pub struct Monitor {
     plan: Option<Plan>,
     /// Codex keeps names in a file of their own, Claude Code in its logs.
     names: Option<Names>,
+    /// Since when nobody has been watching. Nothing newer is forgotten.
+    left: Option<Time>,
     registry: Registry,
 }
 
@@ -119,6 +121,7 @@ impl Monitor {
             quota: Quota::default(),
             plan: None,
             names: None,
+            left: None,
             registry: Registry::default(),
         })
     }
@@ -133,16 +136,19 @@ impl Monitor {
         self.tool
     }
 
-    /// Look up what the tool calls each session. Off until asked for.
+    /// Look up what the tool calls each session and its steps. Off until asked for.
     pub fn show_names(&mut self, on: bool) {
         if on != self.names.is_some() {
             self.names = on.then(Names::default);
-            if self.tool == Tool::Claude {
-                // They are in the rows that were read already.
-                self.logs.clear();
-                self.started = false;
-            }
+            // They are in the rows that were read already.
+            self.logs.clear();
+            self.started = false;
         }
+    }
+
+    /// Hold on to everything that happened since then, however old it gets.
+    pub fn remember(&mut self, left: Option<Time>) {
+        self.left = left;
     }
 
     /// Take in everything written since the last poll. A folder that cannot be
@@ -184,10 +190,11 @@ impl Monitor {
                 }
             }
             let new = |created| match self.tool {
-                Tool::Codex => Session::codex(path),
+                Tool::Codex => Session::codex(path, self.names.is_some()),
                 Tool::Claude => Session::claude(path, created, self.names.is_some()),
             };
-            match tail.follow(path, roots, now, new, &mut self.quota) {
+            let news = |time| needed(time, now, self.left);
+            match tail.follow(path, roots, news, new, &mut self.quota) {
                 Ok(ended) if self.started => self.finished += ended,
                 // A log can be gone by now. The next poll no longer lists it.
                 Err(e) if e.kind() != io::ErrorKind::NotFound => {
@@ -206,7 +213,7 @@ impl Monitor {
                     plan.add(session.take_answers());
                 }
             }
-            tail.forget(now);
+            tail.forget(now, self.left);
         }
         self.started = true;
         if let Some(names) = &mut self.names
@@ -228,26 +235,43 @@ impl Monitor {
         }
     }
 
-    /// What Codex calls a session.
-    fn name(&self, id: &str) -> Option<&String> {
-        let names = &self.names.as_ref()?.names;
-        names.get(id).filter(|name| !name.is_empty())
+    fn sessions(&self) -> impl Iterator<Item = &Session> {
+        self.logs.values().filter_map(|t| t.session.as_ref())
     }
+
+    /// What Codex calls a session is not in its log.
+    fn name(&self, task: &mut Task) {
+        let names = self.names.as_ref().filter(|_| self.tool == Tool::Codex);
+        if let Some((Names { names, .. }, id)) = names.zip(task.id.as_ref())
+            && task.tool == self.tool
+        {
+            task.name = names.get(id).filter(|name| !name.is_empty()).cloned();
+        }
+    }
+}
+
+/// What happened while nobody was watching, seen from now.
+pub fn away(monitors: &[&Monitor], span: (Time, Time), now: Time) -> Past {
+    let mut past = past(monitors.iter().flat_map(|m| m.sessions()), span, now);
+    for monitor in monitors {
+        past.tasks
+            .iter_mut()
+            .for_each(|t| monitor.name(&mut t.task));
+    }
+    past
 }
 
 /// One picture of everything that is watched.
 pub fn view(monitors: &[&Monitor], now: Time) -> View {
-    let logs = || monitors.iter().flat_map(|m| m.logs.values());
-    let mut live = summarize(logs().filter_map(|t| t.session.as_ref()), now);
-    for monitor in monitors.iter().filter(|m| m.tool == Tool::Codex) {
-        for task in live.tasks.iter_mut().filter(|t| t.tool == monitor.tool) {
-            task.name = task.id.as_ref().and_then(|id| monitor.name(id)).cloned();
-        }
+    let mut live = summarize(monitors.iter().flat_map(|m| m.sessions()), now);
+    for monitor in monitors {
+        live.tasks.iter_mut().for_each(|t| monitor.name(t));
     }
+    let logs = monitors.iter().flat_map(|m| m.logs.values());
     View {
         tools: monitors.iter().map(|m| m.tool).collect(),
         finished: monitors.iter().map(|m| m.finished).sum(),
-        unreadable: logs().filter(|t| t.failed).count(),
+        unreadable: logs.filter(|t| t.failed).count(),
         quotas: monitors.iter().filter_map(|m| m.quota(now)).collect(),
         live,
     }
@@ -263,7 +287,7 @@ impl Tail {
         &mut self,
         path: &Path,
         roots: &[PathBuf],
-        now: Time,
+        news: impl Fn(Time) -> bool,
         new: impl Fn(Option<Time>) -> Session,
         quota: &mut Quota,
     ) -> io::Result<u64> {
@@ -276,7 +300,7 @@ impl Tail {
         if id != self.id || len < self.len {
             // First look, or the log was replaced or rewritten.
             let end = last_rows(&mut file, len)?;
-            let quiet = last_stamp(&end).is_some_and(|t| !current(t, now));
+            let quiet = last_stamp(&end).is_some_and(|t| !news(t));
             *self = Self {
                 id,
                 ..Self::default()
@@ -291,7 +315,7 @@ impl Tail {
             return Ok(0);
         }
         // Rows that were there before are history, even when read only now.
-        let news = self.len;
+        let known = self.len;
         let created = || file.metadata()?.created().map(Time::from);
         let session = self.session.get_or_insert_with(|| new(created().ok()));
         let mut reader = BufReader::with_capacity(TAIL as usize, file);
@@ -300,7 +324,7 @@ impl Tail {
         let mut ended = 0;
         // An unfinished row is read again once the rest has arrived.
         while reader.read_until(b'\n', &mut row)? > 0 && row.ends_with(b"\n") {
-            if session.apply(&row) && self.offset >= news {
+            if session.apply(&row) && self.offset >= known {
                 ended += 1;
             }
             self.offset += row.len() as u64;
@@ -311,10 +335,10 @@ impl Tail {
         Ok(ended)
     }
 
-    fn forget(&mut self, now: Time) {
+    fn forget(&mut self, now: Time, left: Option<Time>) {
         if let Some(session) = &mut self.session {
-            session.prune(now);
-            if !session.active(now) {
+            session.prune(now, left);
+            if !session.active(now, left) {
                 self.session = None;
                 self.offset = 0;
             }

@@ -19,6 +19,8 @@ PAYLOAD = {
     "Program": ("agentdesk.exe", ROOT / "target/release/agentdesk.exe"),
     "Guide": ("README.txt", ROOT / "docs/trial/README.txt"),
 }
+# What Windows runs for a click on a notification.
+LINK = '"[#Program]" --clicked "%1"'
 msi = c.WinDLL("msi.dll")
 handle = c.c_uint
 
@@ -127,13 +129,18 @@ def build(tmp, package):
               "s72 S38 s72 i2 S255 S72", "Component", [
                   ("App", "{DE5F9E5E-A101-4F26-A449-86CB7F463FC8}", "INSTALLDIR", 260, "", "Installed"),
               ])
-        # The app writes the same key to name itself as the sender of its notifications.
-        # "*" removes all of it with the app.
+        # The app writes the same keys to name itself as the sender of its notifications
+        # and to be started when one is clicked. "*" removes all of them with the app.
         sender = "Software\\Classes\\AppUserModelId\\" + CONFIG["identifier"]
+        links = "Software\\Classes\\" + CONFIG["identifier"]
         table("Registry", "Registry Root Key Name Value Component_", "s72 i2 l255 L255 L0 s72", "Registry", [
             ("Installed", 1, r"Software\AgentDesk", "InstalledVersion", VERSION, "App"),
             ("Sender", 1, sender, "*", "", "App"),
             ("SenderName", 1, sender, "DisplayName", "AgentDesk", "App"),
+            ("Links", 1, links, "*", "", "App"),
+            ("LinksName", 1, links, "", "URL:AgentDesk", "App"),
+            ("LinksKind", 1, links, "URL Protocol", "", "App"),
+            ("LinksOpen", 1, links + "\\shell\\open\\command", "", LINK, "App"),
         ])
         table("Feature", "Feature Feature_Parent Title Description Display Level Directory_ Attributes",
               "s38 S38 L64 L255 I2 i2 S72 i2", "Feature", [("Main", "", "AgentDesk", "", 1, 1, "INSTALLDIR", 0)])
@@ -206,37 +213,47 @@ def build_setup(package, setup):
         output.replace(setup)
 
 
-def check_shortcuts(db):
-    expected = {"DesktopFolder", "ProgramMenuFolder"}
+def rows(db, query, count):
     view = handle()
-    call("MsiDatabaseOpenViewW", db,
-         "SELECT `Directory_`,`Target`,`WkDir` FROM `Shortcut`", c.byref(view))
+    call("MsiDatabaseOpenViewW", db, query, c.byref(view))
     call("MsiViewExecute", view, 0)
     try:
-        rec = handle()
+        found, rec = [], handle()
         while True:
             status = msi.MsiViewFetch(view, c.byref(rec))
             if status == 259:  # ERROR_NO_MORE_ITEMS
-                break
+                return found
             if status:
                 raise OSError(status, c.FormatError(status))
             fields = []
             try:
-                for index in range(1, 4):
+                for index in range(1, count + 1):
                     buf = c.create_unicode_buffer(256)
                     size = c.c_uint(len(buf))
                     call("MsiRecordGetStringW", rec, index, buf, c.byref(size))
                     fields.append(buf.value)
             finally:
                 call("MsiCloseHandle", rec)
-            if fields[1:] != ["[#Program]", "INSTALLDIR"] or fields[0] not in expected:
-                raise ValueError(f"Unexpected shortcut: {fields}")
-            expected.remove(fields[0])
-        if expected:
-            raise ValueError(f"Missing shortcuts: {expected}")
-        print("verified desktop and Start menu shortcuts")
+            found.append(fields)
     finally:
         call("MsiCloseHandle", view)
+
+
+def check_shortcuts(db):
+    found = rows(db, "SELECT `Directory_`,`Target`,`WkDir` FROM `Shortcut`", 3)
+    places = "DesktopFolder", "ProgramMenuFolder"
+    if sorted(found) != [[place, "[#Program]", "INSTALLDIR"] for place in places]:
+        raise ValueError(f"Unexpected shortcuts: {found}")
+    print("verified desktop and Start menu shortcuts")
+
+
+def check_links(db):
+    found = rows(db, "SELECT `Key`,`Name`,`Value` FROM `Registry`", 3)
+    links = "Software\\Classes\\" + CONFIG["identifier"]
+    for row in ([links, "URL Protocol", ""], [links + "\\shell\\open\\command", "", LINK]):
+        if row not in found:
+            raise ValueError(f"Missing for clicks on notifications: {row}")
+    print("verified what a click on a notification starts")
 
 
 def verify(package):
@@ -245,6 +262,7 @@ def verify(package):
     call("MsiOpenDatabaseW", str(package), None, c.byref(db))
     try:
         check_shortcuts(db)
+        check_links(db)
         view = handle()
         call("MsiDatabaseOpenViewW", db, "SELECT `Data` FROM `_Streams` WHERE `Name`='files.cab'", c.byref(view))
         call("MsiViewExecute", view, 0)

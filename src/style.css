@@ -534,7 +534,7 @@ i {
 .item > .fd-icon { color: var(--fd-text-2); }
 .chips, .banner, .source { margin-bottom: var(--gap); }
 .chips, .tools, .emptyActions, .reason { flex-wrap: wrap; }
-.chips button:not(.link), .tools button, .pagination button {
+.chips button:not(.link), .tools button:not(.primary), .pagination button {
   background: var(--fd-surface);
   font-size: 13px;
   max-width: 100%;
@@ -574,12 +574,38 @@ i {
 .file > div { flex: 1; }
 .file small { display: block; }
 .file:nth-child(2) { margin-top: 14px; }
+.plan { margin-top: 16px; }
+.plan .steps { margin: 8px 0; }
+.plan ol { margin: 0; padding: 0; list-style: none; }
+.plan li { display: flex; align-items: center; gap: 8px; padding: 3px 0; overflow-wrap: anywhere; }
+.plan li small { margin-left: auto; white-space: nowrap; }
+.plan li svg { flex: none; width: 16px; height: 16px; color: #2cb570; stroke-width: 2.4; }
+.plan li i { flex: none; width: 8px; height: 8px; margin: 0 4px; border-radius: 50%; background: var(--line); }
+.plan li[data-stage='doing'] { font-weight: 600; }
+.plan li[data-stage='doing'] i { background: var(--chart); }
+.plan li[data-stage='pending'] { color: var(--fd-text-2); }
+dialog textarea {
+  display: block;
+  width: 100%;
+  height: min(320px, 42vh);
+  padding: 12px 14px;
+  border: 0;
+  border-radius: var(--radius);
+  background: var(--fd-page);
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.6;
+  resize: vertical;
+}
+dialog .failed { color: var(--red); }
 dl { margin: 16px 0; }
 dl > div { display: flex; gap: 16px; align-items: baseline; padding: 6px 0; }
 dt { width: 70px; flex: none; }
 dd { overflow-wrap: anywhere; }
-.tools button { background: var(--fd-page); }
-.tools button:hover:enabled, .choose:hover:enabled, .pagination button:hover:enabled,
+.tools button:not(.primary) { background: var(--fd-page); }
+.tools .back { margin-right: auto; }
+.tools button:not(.primary):hover:enabled, .choose:hover:enabled, .pagination button:hover:enabled,
 .chips button:hover:enabled, .icon:hover:enabled, .calendar:not([data-custom='true']):hover {
   background: var(--line);
 }
@@ -707,12 +733,26 @@ footer { margin: 16px 0 0; text-align: center; }
 .sessions th[scope='row'] { padding-left: 38px; }
 .sessions th[scope='row'] small { margin-left: 8px; }
 .sessions .share { padding-left: 24px; }
+.steps { display: flex; gap: 4px; }
+.steps i { flex: 1; min-width: 0; height: 6px; border-radius: 3px; background: var(--line); }
+.steps [data-stage='done'] { background: #2cb570; }
+.steps [data-stage='doing'] { background: var(--chart); }
+.progress { display: flex; align-items: center; gap: 12px; padding: 0 8px 0 34px; }
+.progress .steps { flex: none; width: 232px; }
+.progress > :last-child:not(:nth-child(2)) { overflow: hidden; text-overflow: ellipsis; color: var(--fd-text-2); }
 .sessions button { width: 100%; padding: 0 8px; font-weight: 400; text-align: left; }
 .sessions button:active:enabled { scale: .997; }
-.sessions svg { width: 18px; color: var(--chart); flex: none; }
-.sessions svg:last-child { width: 16px; color: var(--fd-text-2); }
+:is(.sessions, .past > button) svg { width: 18px; color: var(--chart); flex: none; }
+:is(.sessions, .past > button) svg:last-child { width: 16px; color: var(--fd-text-2); }
 .calls .mark { width: 18px; margin-right: 8px; vertical-align: -4px; }
-.sessions button small { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+:is(.sessions, .past) button small { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.past .between { gap: 12px; margin-bottom: 4px; }
+.past .between h2 { margin-right: auto; }
+.past .between .icon { margin-right: -8px; }
+.past > button { width: 100%; padding: 0 4px; border-top: 1px solid var(--line); border-radius: 0; min-height: 44px; font-weight: 400; text-align: left; white-space: nowrap; }
+.past > button:active:enabled { scale: .997; }
+.past [data-done] .state { color: var(--fd-text); font-weight: 600; }
+.past [data-done] .state::before { background: #2cb570; }
 .state { font-size: 13px; color: var(--fd-text-2); }
 .state::before {
   content: '';

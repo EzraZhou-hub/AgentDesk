@@ -1,8 +1,13 @@
 //! What Codex and Claude Code are doing right now. Each log feeds in its rows as
-//! they are written. Counts, models and folders stay, message text never does.
+//! they are written. Counts, models and folders stay, message text never does,
+//! except for names and steps if the user wants to see them.
 mod claude;
+mod handover;
+mod steps;
 
 pub use claude::{Doing, Open, Program};
+pub use handover::Handover;
+pub use steps::{Act, Action, Stage, Step};
 
 use crate::{
     Tool, Totals, Usage,
@@ -16,15 +21,17 @@ use std::{
     cmp::{Ordering, Reverse},
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
+    ptr,
 };
+use steps::Work;
 
 type Time = DateTime<Local>;
 
 /// Finished turns in real logs paused for less than twelve minutes.
-pub(crate) const QUIET: TimeDelta = TimeDelta::minutes(15);
+const QUIET: TimeDelta = TimeDelta::minutes(15);
 /// Codex does not log that it asks for approval. A call that can need it and
 /// has had no result for this long is probably waiting for the user.
-pub(crate) const PATIENCE: TimeDelta = TimeDelta::seconds(20);
+const PATIENCE: TimeDelta = TimeDelta::seconds(20);
 /// Claude Code does tell. Whoever approves within this time needs no word.
 const MOMENT: TimeDelta = TimeDelta::seconds(5);
 /// How long a turn without an end record stays listed after its last row.
@@ -152,6 +159,7 @@ pub struct Session {
     window: Option<u64>,
     total: Option<Usage>,
     turn: Option<Turn>,
+    work: Work,
     calls: Vec<Call>,
     seen: Option<Time>,
     /// Only the official provider's limits are the subscription's.
@@ -205,8 +213,43 @@ pub struct Task {
     pub failure: Option<Failure>,
     /// When the limit is lifted that it failed for.
     pub resets: Option<Time>,
+    /// The list that it keeps of its work, if it did so in this turn.
+    pub steps: Vec<Step>,
+    /// What it waits for itself while it runs.
+    pub act: Option<Act>,
+    /// How many files of the project it and its helpers changed in this turn.
+    pub changed: usize,
     /// The session itself, then its helpers.
     pub models: Vec<Model>,
+}
+
+impl Task {
+    /// When its state began. Some only show after a while.
+    pub fn began(&self) -> Time {
+        match self.state {
+            State::Approval if self.tool == Tool::Codex => self.since + PATIENCE,
+            State::Stalled => self.since + QUIET,
+            _ => self.since,
+        }
+    }
+}
+
+/// What a session did in a certain time.
+#[derive(Clone, Debug, Serialize)]
+pub struct Did {
+    #[serde(flatten)]
+    pub task: Task,
+    pub used: Totals,
+}
+
+/// What happened between two moments. The sessions are as they are now.
+#[derive(Clone, Debug, Serialize)]
+pub struct Past {
+    pub from: Time,
+    pub to: Time,
+    pub used: Totals,
+    /// Those that need the user first.
+    pub tasks: Vec<Did>,
 }
 
 #[derive(Debug, Serialize)]
@@ -243,6 +286,12 @@ pub struct Live {
 /// Worth holding in memory: from today, or recent enough to cross midnight.
 pub fn current(time: Time, now: Time) -> bool {
     time.date_naive() == now.date_naive() || now - time <= ABANDONED
+}
+
+/// The same, or young enough for someone who left at some time. What fell silent
+/// just before that only turned out to have stopped when they were gone.
+pub fn needed(time: Time, now: Time, left: Option<Time>) -> bool {
+    current(time, now) || left.is_some_and(|left| time + QUIET >= left)
 }
 
 /// When a row was written.
@@ -297,23 +346,26 @@ fn failure(info: &Value) -> Failure {
 }
 
 impl Session {
-    /// A session of Codex. Its log names it in the first row.
-    pub fn codex(log: &Path) -> Self {
+    /// A session of Codex. Its log names it in the first row. What it writes
+    /// down of its work is only read with `texts`.
+    pub fn codex(log: &Path, texts: bool) -> Self {
         Self {
             log: Some(log.to_owned()),
+            work: Work::new(texts),
             ..Self::default()
         }
     }
 
     /// Take in one complete row. Returns whether it ended a turn.
     pub fn apply(&mut self, row: &[u8]) -> bool {
-        let Ok(row) = serde_json::from_slice::<Value>(row) else {
-            return false;
-        };
-        let at = time(&row);
+        serde_json::from_slice(row).is_ok_and(|row| self.take(&row))
+    }
+
+    fn take(&mut self, row: &Value) -> bool {
+        let at = time(row);
         self.seen = self.seen.max(at);
         if self.tool == Tool::Claude {
-            return self.read_claude(&row, at);
+            return self.read_claude(row, at);
         }
         let p = &row["payload"];
         match (row["type"].as_str(), p["type"].as_str(), at) {
@@ -338,6 +390,7 @@ impl Session {
             (Some("event_msg"), Some("task_started"), Some(started)) => {
                 self.window = p["model_context_window"].as_u64().or(self.window);
                 self.pending.clear();
+                self.work.begin(false);
                 self.turn = Some(Turn {
                     id: label(&p["turn_id"]),
                     started,
@@ -370,10 +423,12 @@ impl Session {
                     // A question can still be answered after a normal end.
                     self.pending
                         .retain(|c| c.state == State::Asking && state == State::Finished);
+                    self.work.stop();
                     return true;
                 }
             }
             (Some("response_item"), Some("function_call" | "custom_tool_call"), Some(since)) => {
+                self.work.codex(p, since);
                 if let Some(state) = needs(p)
                     && (self.approves || state == State::Asking)
                     && self.open_turn().is_some()
@@ -385,10 +440,12 @@ impl Session {
             (
                 Some("response_item"),
                 Some("function_call_output" | "custom_tool_call_output"),
-                _,
+                Some(at),
             ) => {
                 // Codex can go on while a question it could show stays open.
                 let output = p["output"].as_str().unwrap_or_default();
+                let call = p["call_id"].as_str().unwrap_or_default();
+                self.work.result(call, true, output, at);
                 let shown = serde_json::from_str::<Value>(output)
                     .is_ok_and(|answer| answer["accepted"] == true);
                 self.pending.retain(|c| {
@@ -396,10 +453,12 @@ impl Session {
                 });
             }
             (Some("event_msg"), Some("user_message"), _) => self.answered(),
-            (Some("event_msg"), Some("item_completed"), _)
-                if p["item"]["type"] == "UserMessage" =>
-            {
-                self.answered();
+            (Some("event_msg"), Some("item_completed"), Some(at)) => {
+                match p["item"]["type"].as_str() {
+                    Some("UserMessage") => self.answered(),
+                    Some("FileChange") => self.work.patched(&p["item"], at),
+                    _ => {}
+                }
             }
             (Some("event_msg"), Some("token_count"), Some(at)) => {
                 let called = self.count(&p["info"], at);
@@ -473,11 +532,12 @@ impl Session {
         true
     }
 
-    /// Whether the log was written to recently, or will be before long.
-    pub fn active(&self, now: Time) -> bool {
+    /// Whether the log was written to recently, or will be before long. The
+    /// user may have left since.
+    pub fn active(&self, now: Time, left: Option<Time>) -> bool {
         let open = self.turn.as_ref().is_some_and(|t| t.end.is_none());
         open && matches!(self.program, Program::Open(_))
-            || self.seen.is_some_and(|t| current(t, now))
+            || self.seen.is_some_and(|t| needed(t, now, left))
     }
 
     /// Hand over the quota readings taken in since the last call.
@@ -491,16 +551,18 @@ impl Session {
     }
 
     /// Forget calls that no view needs any more.
-    pub fn prune(&mut self, now: Time) {
-        self.calls.retain(|c| current(c.time, now));
+    pub fn prune(&mut self, now: Time, left: Option<Time>) {
+        self.calls.retain(|c| needed(c.time, now, left));
     }
 
-    /// What to list for this session, if anything, and since when.
-    fn state(&self, now: Time) -> Option<(State, Time)> {
+    /// What to list for this session, if anything, and since when. Whatever
+    /// happened after the user left is still listed.
+    fn state(&self, now: Time, left: Option<Time>) -> Option<(State, Time)> {
+        let within = |limit, t: Time| now - t <= limit || left.is_some_and(|left| t >= left);
         // Opening an old session writes settings. Only turns and calls are activity.
         let call = self.calls.last().map(|c| c.time);
         let Some(turn) = &self.turn else {
-            let last = call.filter(|t| now - *t <= LINGER)?;
+            let last = call.filter(|t| within(LINGER, *t))?;
             return Some((State::Idle, last));
         };
         let patience = match self.tool {
@@ -517,14 +579,14 @@ impl Session {
         };
         if let Some(end) = &turn.end {
             let last = call.max(Some(end.at))?;
-            let after = (now - last <= LINGER).then(|| asking.unwrap_or((end.state, end.at)));
+            let after = within(LINGER, last).then(|| asking.unwrap_or((end.state, end.at)));
             return told.filter(|(_, since)| *since > end.at).or(after);
         }
 
         let waiting = waits(State::Approval).or(asking).or(told);
         let running = (State::Running, turn.started);
         let seen = self.seen.unwrap_or(turn.started);
-        let stopped = |since| (now - since <= LINGER).then_some((State::Interrupted, since));
+        let stopped = |since| within(LINGER, since).then_some((State::Interrupted, since));
         match program {
             Program::Gone => stopped(seen),
             // It was opened again since. The program that ran the turn is gone.
@@ -540,7 +602,7 @@ impl Session {
                 }
             }
             Program::Unknown => match now - seen {
-                pause if pause > ABANDONED => None,
+                pause if pause > ABANDONED && left.is_none_or(|left| seen + QUIET < left) => None,
                 pause if pause > QUIET => waiting.or(Some((State::Stalled, seen))),
                 _ => waiting.or(Some(running)),
             },
@@ -593,7 +655,8 @@ fn describe(mut entries: Vec<Entry>) -> Model {
     }
 }
 
-fn task(main: Entry, helpers: Vec<Entry>) -> Task {
+/// `family` has all logs of the session, also those that are over.
+fn task<'a>(main: Entry, helpers: Vec<Entry>, family: impl Iterator<Item = &'a Session>) -> Task {
     let Entry { mut at, session } = main;
     let mut groups: BTreeMap<_, Vec<Entry>> = BTreeMap::new();
     for helper in helpers {
@@ -619,6 +682,12 @@ fn task(main: Entry, helpers: Vec<Entry>) -> Task {
     {
         at = (State::Running, turn.started);
     }
+    let work = &session.work;
+    let mut files = HashSet::new();
+    if let Some(turn) = turn {
+        let folder = session.project.as_deref();
+        files.extend(family.flat_map(|s| s.work.changed(folder, turn.started)));
+    }
     Task {
         tool: session.tool,
         id: session.id.clone().filter(|_| session.parent.is_none()),
@@ -637,30 +706,62 @@ fn task(main: Entry, helpers: Vec<Entry>) -> Task {
         seen: session.seen.unwrap_or(at.1),
         failure: end.and_then(|e| e.failure),
         resets: end.and_then(|e| e.resets),
+        steps: work
+            .steps
+            .clone()
+            .into_iter()
+            .filter(|_| work.listed)
+            .collect(),
+        act: work.act().filter(|_| at.0 == State::Running),
+        changed: files.len(),
         models,
     }
 }
 
-/// Every session that is worth a row, with its helpers.
-fn list(sessions: &[&Session], now: Time) -> Vec<Task> {
-    let parents: HashMap<_, _> = sessions
-        .iter()
-        .filter_map(|s| s.id.as_deref().zip(s.parent.as_deref()))
-        .collect();
-    // Helpers can have helpers. Damaged logs could name each other forever.
-    let root = |session: &Session| {
+/// Which session each helper works for.
+struct Kin<'a>(HashMap<&'a str, &'a str>);
+
+impl<'a> Kin<'a> {
+    fn of(sessions: &[&'a Session]) -> Self {
+        let named = sessions.iter();
+        Self(
+            named
+                .filter_map(|s| s.id.as_deref().zip(s.parent.as_deref()))
+                .collect(),
+        )
+    }
+
+    /// Helpers can have helpers. Damaged logs could name each other forever.
+    fn root(&self, session: &'a Session) -> Option<&'a str> {
         let mut id = session.parent.as_deref()?;
-        for _ in 0..=parents.len() {
-            match parents.get(id) {
+        for _ in 0..=self.0.len() {
+            match self.0.get(id) {
                 Some(next) => id = next,
-                None => return Some(id.to_owned()),
+                None => return Some(id),
             }
         }
         None
-    };
+    }
+
+    /// Whether what a session does is a part of what another one does.
+    fn same(&self, session: &'a Session, main: &'a Session) -> bool {
+        if main.parent.is_some() || main.id.is_none() {
+            return ptr::eq(session, main);
+        }
+        self.root(session).or(session.id.as_deref()) == main.id.as_deref()
+    }
+}
+
+/// Every session that is worth a row, with its helpers and its own log.
+fn list<'a>(
+    sessions: &[&'a Session],
+    kin: &Kin<'a>,
+    now: Time,
+    left: Option<Time>,
+) -> Vec<(Task, &'a Session)> {
     let (mut mains, mut helpers) = (Vec::new(), Vec::new());
-    for session in sessions {
-        if let Some(at) = session.state(now)
+    for session in sessions.iter().copied() {
+        if let Some(at) = session.state(now, left)
             && !session.copied(sessions)
         {
             let entry = Entry { at, session };
@@ -672,18 +773,25 @@ fn list(sessions: &[&Session], now: Time) -> Vec<Task> {
     }
     let mut alone = Vec::new();
     for helper in helpers {
-        let id = root(helper.session);
+        let id = kin.root(helper.session);
         let main = mains
             .iter_mut()
-            .find(|(main, _)| id.is_some() && main.session.id == id);
+            .find(|(main, _)| id.is_some() && main.session.id.as_deref() == id);
         match main {
             Some((_, group)) => group.push(helper),
             None => alone.push((helper, Vec::new())),
         }
     }
     mains.append(&mut alone);
-    let mut tasks: Vec<_> = mains.into_iter().map(|(m, h)| task(m, h)).collect();
-    tasks.sort_by(|a, b| order((a.state, a.since), (b.state, b.since)));
+    let mut tasks: Vec<_> = mains
+        .into_iter()
+        .map(|(entry, helpers)| {
+            let main = entry.session;
+            let family = sessions.iter().copied().filter(|s| kin.same(s, main));
+            (task(entry, helpers, family), main)
+        })
+        .collect();
+    tasks.sort_by(|(a, _), (b, _)| order((a.state, a.since), (b.state, b.since)));
     tasks
 }
 
@@ -695,25 +803,74 @@ fn sum<'a>(calls: impl Iterator<Item = &'a &'a Call>) -> Totals {
     totals
 }
 
-/// One picture of every session at a given moment.
-pub fn summarize<'a>(sessions: impl IntoIterator<Item = &'a Session>, now: Time) -> Live {
+/// The latest first, so that they come before their copies.
+fn sorted<'a>(sessions: impl IntoIterator<Item = &'a Session>) -> Vec<&'a Session> {
     let mut sessions: Vec<_> = sessions.into_iter().collect();
     sessions.sort_by_key(|s| Reverse(s.seen));
+    sessions
+}
 
-    // A copied log repeats calls that another log already holds.
+/// The calls of a time, each with its session. A copied log repeats calls that
+/// another log already holds.
+fn calls<'a>(
+    sessions: &[&'a Session],
+    wanted: impl Fn(Time) -> bool,
+) -> Vec<(&'a Session, &'a Call)> {
     let mut known = HashSet::new();
-    let mut calls: Vec<&Call> = sessions
+    sessions
         .iter()
-        .flat_map(|s| s.calls.iter().map(|c| (c.id.as_ref().or(s.id.as_ref()), c)))
-        .filter(|(id, c)| current(c.time, now) && known.insert((*id, c.time, c.total)))
-        .map(|(_, c)| c)
-        .collect();
-    calls.sort_by_key(|c| Reverse(c.time));
+        .flat_map(|s| s.calls.iter().map(move |c| (*s, c)))
+        .filter(|(s, c)| {
+            let id = c.id.as_ref().or(s.id.as_ref());
+            wanted(c.time) && known.insert((id, c.time, c.total))
+        })
+        .collect()
+}
 
-    // A session can go on in a second log. The latest one speaks for it.
+/// A session can go on in a second log. The latest one speaks for it.
+fn latest(mut sessions: Vec<&Session>) -> Vec<&Session> {
     let mut ids = HashSet::new();
     sessions.retain(|s| s.id.is_none() || ids.insert(&s.id));
-    let tasks = list(&sessions, now);
+    sessions
+}
+
+/// What happened while the user was away, seen from now. Only sessions that
+/// did something in that time are in it.
+pub fn past<'a>(
+    sessions: impl IntoIterator<Item = &'a Session>,
+    (from, to): (Time, Time),
+    now: Time,
+) -> Past {
+    let sessions = sorted(sessions);
+    let calls = calls(&sessions, |time| (from..=to).contains(&time));
+    let sessions = latest(sessions);
+    let kin = Kin::of(&sessions);
+    let tasks = list(&sessions, &kin, now, Some(from)).into_iter();
+    let did = tasks.map(|(task, main)| {
+        let own = calls.iter().filter(|(s, _)| kin.same(s, main));
+        let used = sum(own.map(|(_, call)| call));
+        Did { task, used }
+    });
+    Past {
+        from,
+        to,
+        used: sum(calls.iter().map(|(_, call)| call)),
+        tasks: did
+            .filter(|did| did.used.total > 0 || (from..=to).contains(&did.task.began()))
+            .collect(),
+    }
+}
+
+/// One picture of every session at a given moment.
+pub fn summarize<'a>(sessions: impl IntoIterator<Item = &'a Session>, now: Time) -> Live {
+    let sessions = sorted(sessions);
+    let calls = calls(&sessions, |time| current(time, now)).into_iter();
+    let mut calls: Vec<_> = calls.map(|(_, call)| call).collect();
+    calls.sort_by_key(|c| Reverse(c.time));
+
+    let sessions = latest(sessions);
+    let tasks = list(&sessions, &Kin::of(&sessions), now, None).into_iter();
+    let tasks = tasks.map(|(task, _)| task).collect();
 
     let minute = |t: Time| t.timestamp().div_euclid(60);
     let mut chart: BTreeMap<_, Vec<u128>> = BTreeMap::new();

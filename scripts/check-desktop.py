@@ -1,4 +1,5 @@
 """Test empty state and isolated synthetic logs in a hidden WebView2 profile."""
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 from datetime import date, datetime, timedelta
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree
 
 from playwright.sync_api import expect, sync_playwright
@@ -29,6 +31,7 @@ auto = "--auto" in sys.argv
 quota = "--quota" in sys.argv
 several = "--sessions" in sys.argv
 both = "--claude" in sys.argv
+progress = "--tasks" in sys.argv
 # Never point automated UI tests at the developer's own logs.
 home = profile / "mock codex"
 settings["CODEX_HOME"] = str(home)
@@ -76,6 +79,14 @@ class Codex:
         self.row("event_msg", type="token_count", info={"total_token_usage": usage(self.total),
                  "last_token_usage": usage(tokens), "model_context_window": 1000},
                  rate_limits=limits if named else None)
+    def item(self, kind, **fields):
+        self.row("event_msg", type="item_completed", item={"type": kind, **fields})
+    def wants(self, text):
+        self.item("UserMessage", content=[{"type": "text", "text": text}])
+    def says(self, text):
+        self.item("AgentMessage", content=[{"type": "Text", "text": text}])
+    def changes(self, *files):
+        self.item("FileChange", status="completed", changes={file: {"type": "update"} for file in files})
     def ask(self):
         self.row("response_item", type="function_call", name="request_user_input_async",
                  call_id="question", arguments="{}")
@@ -97,13 +108,15 @@ class Codex:
 class Claude:
     """Writes a log the way Claude Code does, and next to it which program has the session open."""
     opened = []
-    def __init__(self, name, project="Live", model="claude-opus-5-6", minutes_ago=0, entrypoint="claude-desktop"):
-        folder = projects / ("D--Projects-" + project)
+    def __init__(self, name, project="Live", model="claude-opus-5-6", minutes_ago=0, entrypoint="claude-desktop",
+                 base="D:\\Projects"):
+        cwd = f"{base}\\{project}"
+        folder = projects / re.sub("[^A-Za-z0-9]", "-", cwd)
         folder.mkdir(parents=True, exist_ok=True)
         self.path = folder / f"{name}.jsonl"
         self.path.touch()
         self.name, self.model, self.ago, self.answers = name, model, minutes_ago, 0
-        self.fields = {"sessionId": name, "cwd": "D:\\Projects\\" + project, "entrypoint": entrypoint}
+        self.fields = {"sessionId": name, "cwd": cwd, "entrypoint": entrypoint, "gitBranch": "login"}
         self.since = datetime.fromtimestamp(self.path.stat().st_ctime).strftime("%H:%M")
         self.process = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE,
                                         creationflags=subprocess.CREATE_NO_WINDOW)
@@ -126,18 +139,26 @@ class Claude:
                "message": {"role": kind, "content": content, **message}}
         with open(self.path, "a", encoding="utf8", newline="\n") as file:
             file.write(json.dumps(row) + "\n")
-    def prompt(self):
-        self.row("user", "synthetic prompt")
-    def answer(self, tokens, stop="tool_use", tool=None):
+    def prompt(self, text="synthetic prompt"):
+        self.row("user", text)
+    def answer(self, tokens, stop="tool_use", tool=None, input={}, text="ok"):
         """A tenth of the input is new, two tenths go to the cache and the rest comes from it."""
         self.answers += 1
         usage = {"input_tokens": tokens // 10, "cache_creation_input_tokens": tokens // 5,
-                 "cache_read_input_tokens": tokens - tokens // 10 - tokens // 5, "output_tokens": 10}
-        block = {"type": "tool_use", "id": "call", "name": tool, "input": {}} if tool else {"type": "text", "text": "ok"}
+                 "cache_read_input_tokens": tokens - tokens // 10 - tokens // 5, "output_tokens": 10 if tokens else 0}
+        block = {"type": "tool_use", "id": "call", "name": tool, "input": input} if tool else {"type": "text", "text": text}
         self.row("assistant", [block], {"id": f"{self.name}-{self.answers}", "model": self.model,
                  "stop_reason": stop, "usage": usage}, effort="max")
     def result(self):
         self.row("user", [{"type": "tool_result", "tool_use_id": "call", "content": "synthetic answer"}])
+    def did(self, tool, **input):
+        self.answer(0, tool=tool, input=input)
+        self.result()
+    def plan(self, *steps, **change):
+        """The list of steps the way the desktop app has it kept: as a whole, then what changes."""
+        stages = ["in_progress"] + ["pending"] * (len(steps) - 1)
+        items = [{"content": text, "status": stage} for text, stage in zip(steps, stages)]
+        self.did("mcp__ccd_turn__update_plan", **({"items": items} if steps else change))
     def fail(self, error, resets):
         self.row("assistant", [{"type": "text", "text": "API Error"}],
                  {"id": "x", "model": "<synthetic>", "stop_reason": "stop_sequence", "usage": {}},
@@ -180,11 +201,11 @@ def write_week():
             row["timestamp"] = (date.today() - delta).isoformat() + stamp[10:]
         (sessions / file.name).write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf8")
 
-if auto or quota or several or both:
+if auto or quota or several or both or progress:
     write_session()
 else:
     write_week()
-if both:
+if both or progress:
     write_claude()
 scale = "--scale-125" in sys.argv
 settings["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
@@ -219,8 +240,22 @@ def toasts():
 def jumps():
     """Everything that would have been opened or brought to the front so far."""
     return [row for row in notices() if "tag" not in row]
+browser = None
+@contextmanager
+def showing():
+    """A failed check also tells what was in the windows at that moment."""
+    try:
+        yield
+    except Exception:
+        for page in [page for context in (browser.contexts if browser else []) for page in context.pages]:
+            try:
+                shown = " ".join(page.locator("body").text_content(timeout=2000).split())
+                print("in", page.url, page.evaluate("document.querySelector('#island')?.className"), shown[:3000])
+            except Exception as gone:
+                print("in", page.url, "nothing,", str(gone).splitlines()[0])
+        raise
 try:
-    with sync_playwright() as pw:
+    with sync_playwright() as pw, showing():
         browser = pw.chromium.connect_over_cdp(launch())
         errors = []
         def find(name, browser=browser):
@@ -256,6 +291,8 @@ try:
             soon(lambda: len(toasts()) >= len(told))
             page.wait_for_timeout(1500)
             assert toasts() == told, (toasts(), told)
+            # Windows starts an app for its link, and that is up to the user.
+            assert not any("codex:" in row.get("xml", "") for row in notices()), notices()
         def goes(**where):
             went.append(where)
             soon(lambda: len(jumps()) >= len(went))
@@ -429,7 +466,8 @@ try:
             """The floating island, in a window that this test never shows."""
             island = find("island.html")
             strip, card = island.locator("#strip"), island.locator("#card")
-            says = lambda text: strip.filter(has_text=re.compile(text)).wait_for(state="attached")
+            says = lambda text, wait=5000: strip.filter(has_text=re.compile(text)).wait_for(
+                state="attached", timeout=wait)
             opened = lambda is_open: island.locator("#island.open").wait_for(
                 state="attached" if is_open else "detached")
             hover = lambda on: island.mouse.move(400, 10 if on else island.evaluate("innerHeight") - 1)
@@ -462,7 +500,8 @@ try:
             says(r"02:\d\d$")
             main.end()
             says(r"^Live本轮500用时02:\d\d$")
-            says("^今日2.40k$")
+            # The word on its end stays for five seconds, as long as a wait lasts here.
+            says("^今日2.40k$", 10000)
             for log in (main, quick):
                 log.file.close()
             sessions.rename(home / "away")
@@ -472,7 +511,7 @@ try:
             for log in (main, quick):
                 Path(log.file.name).unlink()
             with island.expect_event("close"):
-                card.locator("button").last.evaluate("el=>el.click()")
+                card.get_by_label("隐藏灵动岛").evaluate("el=>el.click()")
             assert json.loads((data / "island.json").read_text())["shown"] is False
             click('button[title="设置"]')
             toggle = '.preferences input[aria-label="显示灵动岛"]'
@@ -655,6 +694,7 @@ try:
             first, second = tasks.all_inner_texts()
             assert main.opened + " 开始" in first and "可能在等你批准 00:" in first, first
             assert "失败 · 额度已用完" in second, second
+            assert "交给" not in card.inner_text(), "there is nobody to hand it over to"
             picture("island-card", island)
             hover(island, False)
             # Whoever opens the card has seen what failed. What waits goes on waiting.
@@ -671,8 +711,16 @@ try:
                 assert part in details, (part, details)
             picture("sessions-details")
             back = dialog.get_by_text("回到会话")
+            (data / "closed").touch()
+            back.evaluate("el=>el.click()")
+            shut = dialog.get_by_text("没有跳转：Codex 还没打开，先手动打开它。", exact=True)
+            shut.wait_for()
+            picture("sessions-shut")
+            assert jumps() == went, (jumps(), went)
+            (data / "closed").unlink()
             back.evaluate("el=>el.click()")
             goes(open="codex://threads/live-main")
+            shut.wait_for(state="detached")
             page.keyboard.press("Escape")
 
             # Nothing opens unless it is certain what. Then the details say why.
@@ -723,6 +771,13 @@ try:
             goes(open="codex://threads/live-main")
             hover(island, False)
             says(r"^Terminal000:\d\d\+2$")
+            (data / "closed").touch()
+            press(tasks.filter(has_text=main.model))
+            goes(open="main")
+            shut.wait_for()
+            page.keyboard.press("Escape")
+            (data / "closed").unlink()
+            hover(island, False)
 
             row(main).locator("button").evaluate("el=>el.click()")
             dialog.get_by_text("查看用量事件").evaluate("el=>el.click()")
@@ -938,7 +993,13 @@ try:
             for part in ("Claude Code 写明它从", "起在等你批准", "Claude 桌面版", claude.name, str(claude.path)):
                 assert part in dialog.inner_text(), (part, dialog.inner_text())
             picture("claude-details")
-            dialog.get_by_text("打开 Claude").evaluate("el=>el.click()")
+            back = dialog.get_by_text("切换到 Claude", exact=True)
+            (data / "closed").touch()
+            back.evaluate("el=>el.click()")
+            dialog.get_by_text("没有跳转：Claude 还没打开，先手动打开它。", exact=True).wait_for()
+            assert jumps() == went, (jumps(), went)
+            (data / "closed").unlink()
+            back.evaluate("el=>el.click()")
             goes(front="Claude")
             page.keyboard.press("Escape")
             island.mouse.click(400, 10)
@@ -1195,6 +1256,295 @@ try:
             assert not errors, errors
             print("claude-ok")
 
+        def check_tasks():
+            """How far a session is, what happened while nobody was there, and how the other app takes over."""
+            island = find("island.html")
+            strip, card = island.locator("#strip"), island.locator("#card")
+            rows, dialog = page.locator(".sessions tbody"), page.locator("dialog[open]")
+            row = lambda name: rows.filter(has=page.locator("th b", has_text=name))
+            section = lambda name: card.locator("section", has=island.locator("b", has_text=name))
+            def says(text):
+                strip.filter(has_text=re.compile(text)).wait_for(state="attached", timeout=10000)
+            def shows(name, text, of=row):
+                of(name).filter(has_text=re.compile(text, re.S)).wait_for(state="attached", timeout=10000)
+            opened = lambda is_open, timeout=5000: island.locator("#island.open").wait_for(
+                state="attached" if is_open else "detached", timeout=timeout)
+            # What came out of a conversation, or out of a tool.
+            words = ("看代码", "改登录页", "跑测试", "更新文档", "打包")
+            seen = lambda: page.locator("body").inner_text() + card.text_content()
+            def switch(name):
+                click('button[title="设置"]')
+                page.locator(".preferences").get_by_label(name).evaluate("el=>el.click()")
+                page.keyboard.press("Escape")
+
+            # How far it is comes from its own list. What the steps say stays out until asked for.
+            nova = Claude("tasks-nova", "Nova", minutes_ago=2)
+            nova.prompt("secret-5967")
+            nova.ago = 0
+            nova.plan(*words)
+            nova.answer(200)
+            shows("Nova", "第 1/5 步")
+            nova.plan(advance=True)
+            nova.plan(advance=True)
+            shows("Nova", "正在调用 02:.*第 3/5 步")
+            says(r"^NovaClaude3/5210\d\d:\d\d$")
+            stages = lambda of: of.locator(".steps i").evaluate_all("els=>els.map(el=>el.dataset.stage)")
+            for part in (row("Nova"), section("Nova")):
+                assert stages(part) == ["done", "done", "doing", "pending", "pending"], stages(part)
+            expect(strip.locator(".edge")).to_have_attribute("style", "width: 50%;")
+            # It moves there.
+            boxes = lambda: (strip.locator(".edge").bounding_box(), strip.bounding_box())
+            half = lambda edge, line: abs(edge["width"] / line["width"] - .5) < .02
+            soon(lambda: half(*boxes()))
+            edge, line = boxes()
+            assert half(edge, line), (edge, line)
+            assert line["y"] + line["height"] - 3 <= edge["y"] <= line["y"] + line["height"] - 2, (edge, line)
+            picture("tasks-strip", island)
+            # Nobody has to wonder about a call that takes its time.
+            nova.ago = .7
+            nova.answer(0, tool="Bash", input={"command": "secret-5967"})
+            nova.ago = 0
+            shows("Nova", r"正在执行命令，已 4\d 秒 · 本轮 02:")
+            shows("Nova", r"正在执行命令，已 4\d 秒第 3/5 步", section)
+            nova.result()
+            shows("Nova", "正在调用 0")
+            for file in ("Nova\\src\\Login.tsx", "Nova\\src\\auth.ts", "Elsewhere\\notes.md"):
+                nova.did("Edit", file_path="D:\\Projects\\" + file)
+            row("Nova").locator("button").evaluate("el=>el.click()")
+            dialog.get_by_text("项目里 2 个文件，不含命令改的").wait_for()
+            assert "步骤写了什么属于对话内容" in dialog.inner_text() and stages(dialog)[2] == "doing"
+            page.keyboard.press("Escape")
+            assert not [word for word in (*words, "secret-5967") if word in seen()], seen()
+            looks(fits(".sessions"), "tasks")
+            switch("显示会话名称和步骤")
+            shows("Nova", "第 3/5 步跑测试")
+            shows("Nova", "第 3/5 步 · 跑测试", section)
+            row("Nova").locator("button").evaluate("el=>el.click()")
+            listed = lambda: dialog.locator(".plan li").evaluate_all("els=>els.map(el=>[el.dataset.stage,el.innerText.trim()])")
+            soon(lambda: len(listed()) == 5)
+            assert [text.split() for _, text in listed()] == [
+                ["看代码"], ["改登录页"], ["跑测试", "正在做"], ["更新文档"], ["打包"]], listed()
+            picture("tasks-details")
+            page.keyboard.press("Escape")
+            hover(island, True)
+            picture("tasks-card", island)
+            hover(island, False)
+            switch("显示会话名称和步骤")
+            shows("Nova", "第 3/5 步$|第 3/5 步claude")
+            assert not [word for word in words if word in seen()], seen()
+
+            # Nobody is there for 25 minutes. One is done with its list by then, one has failed, one has no list.
+            absent = data / "idle"
+            absent.write_text("1500")
+            page.wait_for_timeout(2200)
+            nova.plan(done=[3, 4, 5])
+            nova.answer(300, stop="end_turn", text="secret-5967")
+            work = profile / "work"
+            (work / "Comet").mkdir(parents=True)
+            comet = Claude("tasks-comet", "Comet", "claude-sonnet-5-6", minutes_ago=20, base=str(work))
+            comet.prompt("先看看登录页")
+            comet.prompt("<system-reminder>secret-5967</system-reminder>登录页加上错误提示，\n要能重试")
+            comet.plan(*words[:4])
+            comet.plan(advance=True)
+            comet.did("Edit", file_path=f"{work}\\Comet\\src\\Login.tsx")
+            comet.did("Edit", file_path=f"{work}\\secret-5967.ts")
+            comet.answer(100, text="登录页改了一半。")
+            comet.ago = 12
+            resets = int(time.time()) + 3600
+            comet.fail("usage_limit", resets)
+            atlas = Codex("tasks-atlas", "gpt-live", "high", minutes_ago=15, project="Atlas")
+            atlas.start()
+            atlas.wants("导出改成 CSV")
+            atlas.call(100)
+            atlas.changes("D:\\Projects\\Atlas\\export.ts")
+            atlas.says("导出改好了。")
+            atlas.ago = 10
+            atlas.call(400)
+            atlas.end()
+            shows("Comet", "失败 · 额度已用完")
+            shows("Atlas", "分钟前结束")
+            page.wait_for_timeout(1200)
+            past = page.locator(".card.past")
+            assert not past.count() and not card.locator(".way").count(), "nobody is back yet"
+            absent.unlink()
+            opened(True)
+            summary = card.locator(".past")
+            title = summary.locator(".title").inner_text().split()
+            # Claude: 210 and 310 of the one, 110 of the other. Codex: 500.
+            assert title == ["你离开了", "25", "分钟", "用了", "1.13k"], title
+            told_rows = [" ".join(text.split()) for text in summary.locator("section").all_inner_texts()]
+            assert len(told_rows) == 3, told_rows
+            assert told_rows[0].startswith("Comet Claude 失败 · 额度已用完 停在第 2/4 步，改了 1 个文件 交给 Codex"), told_rows
+            by_name = {text.split()[0]: text for text in told_rows}
+            assert re.match(r"Nova Claude 做完了 改了 2 个文件，用时 02:\d\d ", by_name["Nova"]), told_rows
+            assert re.match(r"Atlas Codex 本轮结束 改了 1 个文件，用时 05:0\d 500$", by_name["Atlas"]), told_rows
+            picture("tasks-away", island)
+            shown = past.inner_text()
+            for part in ("你离开了 25 分钟", "做完了", "停在第 2/4 步，改了 1 个文件", "本轮结束"):
+                assert part in shown, (part, shown)
+            assert "secret-5967" not in seen()
+            looks(fits(".past"), "tasks-away")
+            # It goes by itself, and does not come again. For a while the card leads there.
+            opened(False, 16000)
+            island.reload()
+            # Nobody has pointed at it, so the line still has what needs the user.
+            says("^CometClaude失败 · 额度已用完$")
+            hover(island, True)
+            way = card.locator(".way", has_text="你离开了 25 分钟，用了")
+            low = way.bounding_box()["y"]
+            way.click()
+            summary.wait_for()
+            # It is smaller than the list. The card waits for a pointer that this leaves outside, but not for long.
+            island.wait_for_timeout(1500)
+            assert island.locator("#island").bounding_box()["height"] < low
+            opened(True)
+            opened(False, 6000)
+            hover(island, True)
+            way.click()
+            card.get_by_label("返回会话列表").click()
+            section("Comet").wait_for()
+            past.get_by_label("收起摘要").evaluate("el=>el.click()")
+            past.wait_for(state="detached")
+            page.reload()
+            # This connects the folders again. For up to a second no session is known, neither here nor in the island.
+            wait(".sub")
+            page.wait_for_timeout(2200)
+            row("Comet").wait_for(state="attached")
+            assert not past.count()
+
+            # Nobody but the user opens the other app. Until then none of this can be used.
+            shut = lambda place, app: place.get_by_text(f"{app} 还没打开，先手动打开它。", exact=True)
+            costs = lambda place, app: place.get_by_text(f"填过去后，{app} 新会话里没发送的草稿会被替换。", exact=True)
+            fills = lambda place, app: place.get_by_role("button", name=f"填到 {app}", exact=True)
+            copies = lambda place: place.get_by_role("button", name="复制")
+            def leads_there_once_open(place, app, name, of):
+                (data / "closed").touch()
+                way = place.get_by_role("button", name=f"先打开 {app}", exact=True)
+                expect(way).to_be_disabled()
+                expect(way).to_have_attribute("title", f"{app} 还没打开，先手动打开它。")
+                assert not place.get_by_text(f"交给 {app}").count()
+                picture(name, of)
+                (data / "closed").unlink()
+                expect(place.get_by_role("button", name=f"交给 {app}", exact=True)).to_be_enabled()
+                assert not way.count()
+            def stops_once_closed(where, place, app, name):
+                (data / "closed").touch()
+                shut(place, app).wait_for()
+                expect(fills(place, app)).to_be_disabled()
+                expect(copies(place)).to_be_disabled()
+                assert not costs(place, app).count()
+                picture(name, where)
+                before = len(jumps())
+                ask = "to => __TAURI_INTERNALS__.invoke('handover_open', { to, folder: null, text: 'x' }).catch(String)"
+                assert where.evaluate(ask, app.lower()) == shut(place, app).inner_text()
+                assert len(jumps()) == before, "it was opened"
+                (data / "closed").unlink()
+                costs(place, app).wait_for()
+                expect(fills(place, app)).to_be_enabled()
+                expect(copies(place)).to_be_enabled()
+                assert not shut(place, app).count()
+
+            # The other app takes over. All that it gets is what the user said and what was done in the project.
+            leads_there_once_open(section("Comet"), "Codex", "tasks-first", island)
+            way.click()
+            leads_there_once_open(summary, "Codex", "tasks-away-first", island)
+            card.get_by_label("返回会话列表").click()
+            section("Comet").get_by_text("交给 Codex").click()
+            panel = card.locator(".over")
+            panel.locator("dd").first.wait_for()
+            said = [part.split("\n") for part in panel.locator("dl > div").all_inner_texts()]
+            assert said == [["目标", "登录页加上错误提示，要能重试"], ["已做", "看代码"], ["还剩", "改登录页、跑测试、更新文档"],
+                            ["改过", "Login.tsx"]], said
+            assert panel.locator(".title").inner_text().split() == ["把", "Comet", "交给", "Codex", "来自", "Claude"]
+            stops_once_closed(island, panel, "Codex", "tasks-shut")
+            # What it costs is said before, and what came of it takes that place.
+            expect(fills(panel, "Codex")).to_have_accessible_description(costs(panel, "Codex").inner_text())
+            picture("tasks-handover", island)
+            fills(panel, "Codex").click()
+            panel.get_by_text("已转到 Codex").wait_for()
+            assert not costs(panel, "Codex").count()
+            soon(lambda: len(jumps()) > len(went))
+            link = jumps()[-1]["open"]
+            goes(open=link)
+            assert link.startswith("codex://threads/new?path="), link
+            sent = {name: value for name, (value,) in parse_qs(urlsplit(link).query, strict_parsing=True).items()}
+            assert sent["path"] == str(work / "Comet"), sent["path"]
+            for part in ("接着做 Claude Code 没做完的任务。", "1. 先看看登录页", "2. 登录页加上错误提示，\n   要能重试",
+                         "- [x] 第 1 步 看代码", "- [ ] 第 2 步 改登录页（做到这一步）", "- [ ] 第 4 步 更新文档",
+                         "登录页改了一半。", "- `src\\Login.tsx`", f"停下的原因：额度已用完，{when(resets)} 重置",
+                         f"项目目录：`{work}\\Comet`", "分支：`login`"):
+                assert part in sent["prompt"], (part, sent["prompt"])
+            assert "secret-5967" not in link and "API Error" not in link, sent["prompt"]
+            panel.get_by_text("复制", exact=True).click()
+            panel.get_by_text("已复制").wait_for()
+            goes(copy=sent["prompt"])
+            card.get_by_label("返回会话列表").click()
+            section("Comet").wait_for()
+            hover(island, False)
+
+            # In the main window the whole text can be read before, here for the other way round and by keyboard.
+            button = lambda name: dialog.get_by_role("button", name=name)
+            def enter(target):
+                target.focus()
+                page.keyboard.press("Enter")
+            enter(row("Atlas").locator("button"))
+            leads_there_once_open(dialog, "Claude", "tasks-details-first", page)
+            enter(button("交给 Claude"))
+            text = dialog.get_by_label("要交过去的内容")
+            text.wait_for()
+            assert page.evaluate("document.activeElement.innerText") == "返回"
+            assert dialog.locator("h2").inner_text() == "把 Atlas 交给 Claude"
+            assert not dialog.locator(".banner").count()
+            whole = text.input_value()
+            assert whole.startswith("在 Codex 做过的基础上继续。") and whole.endswith("接下来要做的是："), whole
+            for part in ("导出改成 CSV", "导出改好了。", "- `export.ts`"):
+                assert part in whole, (part, whole)
+            stops_once_closed(page, dialog, "Claude", "tasks-text-shut")
+            expect(fills(dialog, "Claude")).to_have_accessible_description(costs(dialog, "Claude").inner_text())
+            looks(fits("dialog[open]"), "tasks-text")
+            enter(button("填到 Claude"))
+            dialog.get_by_text("已转到 Claude").wait_for()
+            assert not costs(dialog, "Claude").count()
+            soon(lambda: len(jumps()) > len(went))
+            link = jumps()[-1]["open"]
+            goes(open=link)
+            # That folder does not exist here, so the user picks one there.
+            assert link.startswith("claude://code/new?q="), link
+            assert parse_qs(urlsplit(link).query, strict_parsing=True) == {"q": [whole]}
+            enter(button("复制全文"))
+            goes(copy=whole)
+            enter(button("返回"))
+            expect(button("交给 Claude")).to_be_focused()
+            page.keyboard.press("Escape")
+            comet.ago = 0
+            comet.prompt()
+            shows("Comet", "正在调用 00:")
+            assert not section("Comet").get_by_text("交给").count(), "it goes on by itself"
+            row("Comet").locator("button").evaluate("el=>el.click()")
+            button("交给 Codex").evaluate("el=>el.click()")
+            dialog.locator(".banner", has_text="它还在进行").wait_for()
+            page.keyboard.press("Escape")
+
+            # Whoever does not want to be disturbed can still look it up, and it can be turned off.
+            card.get_by_label("免打扰").evaluate("el=>el.click()")
+            expect(card.get_by_label("免打扰")).to_have_attribute("aria-pressed", "true")
+            absent.write_text("900")
+            page.wait_for_timeout(2200)
+            absent.unlink()
+            # Away again after a glance, which counts as one absence. It was put away before, so it is a new one.
+            past.get_by_text(re.compile("你离开了 2[5-9] 分钟")).wait_for()
+            card.locator(".way").wait_for(state="attached")
+            page.wait_for_timeout(1200)
+            opened(False)
+            click('button[title="设置"]')
+            page.locator(".preferences").get_by_label("回来时汇总").select_option("0")
+            page.keyboard.press("Escape")
+            card.locator(".way").wait_for(state="detached")
+            past.wait_for(state="detached")
+            assert jumps() == went, (jumps(), went)
+            assert not errors, errors
+            print("tasks-ok")
+
         def check_rollback():
             """A rolled back conversation counts in full and shows its evidence."""
             logs = []
@@ -1220,9 +1570,9 @@ try:
             wait(".sub")
             check_sessions()
             sys.exit()
-        if quota or both:
+        if quota or both or progress:
             wait(".sub")
-            check_claude() if both else check_quota()
+            check_claude() if both else check_tasks() if progress else check_quota()
             page.evaluate("document.title='agentdesk-smoke-ok'")
             process.wait(8)
             sys.exit()

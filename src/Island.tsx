@@ -1,22 +1,27 @@
 import './fd/icons.js';
 import './island.css';
-import { type PointerEvent, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { type PointerEvent, type ReactNode, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { Icon } from './Charts';
-import { Remains, followed, several, useLive } from './Live';
-import { type Alert, type LiveView, type Task, effortLabel, leaf, shortNames } from './model';
+import { Bar, Remains, followed, several, useLive } from './Live';
+import { pass, stuck, useHandover } from './handover';
+import { type Alert, type Away, type LiveView, type Step, type Task, type Tool, effortLabel, leaf, shortNames } from './model';
 import { details, historical, level, moment, percentLeft, quotaOf, resetAt, windowName } from './quota';
-import { brief, doing, elapsed, keyOf, label, waits } from './sessions';
+import { brief, doing, elapsed, gone, halt, keyOf, label, outcome, progress, waits } from './sessions';
 import type { IslandSettings, NotifySettings } from './Settings';
 
 /** Size of the window, as in island.rs. */
 const WIDTH = 800;
-const HEIGHT = 480;
+const HEIGHT = 600;
 /** Sessions that the card has room for. */
 const ROOM = 5;
+/** Seconds that a summary stays up when nobody points at it. */
+const STAY = 12;
 
-type Place = { docked: boolean; up: boolean; left: number; right: number; settings: IslandSettings };
+type Place = {
+  docked: boolean; up: boolean; left: number; right: number; room: number; visible: boolean; settings: IslandSettings;
+};
 type Rect = [x: number, y: number, width: number, height: number];
 
 const digits = new Intl.NumberFormat('en', {
@@ -61,6 +66,14 @@ function useShape(open: boolean, place?: Place) {
   const strip = useRef<HTMLDivElement>(null);
   const card = useRef<HTMLDivElement>(null);
   const cut = useRef<{ goal: string; now: Rect; done: Promise<unknown>; timer: number }>(undefined);
+  // Parts of them can change by themselves.
+  const [, measure] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => {
+    const watch = new ResizeObserver(measure);
+    watch.observe(strip.current!);
+    watch.observe(card.current!);
+    return () => watch.disconnect();
+  }, []);
   useLayoutEffect(() => {
     if (!place) return;
     const { offsetWidth: w, offsetHeight: h } = (open ? card : strip).current!;
@@ -161,18 +174,99 @@ function Line({ view, error, warning, about, more }: {
   }
   const [task] = busy;
   const [first] = task.models;
+  const at = progress(task);
   return (
     <>
       <i className="dot" data-state="running" />
       {name(task)}
+      {at && <span>{at.count}</span>}
       <b>{short(first.turn?.total)}</b>
       <span className="dim">{since(first.since)}</span>
       {busy.length > 1 && <span className="badge">+{busy.length - 1}</span>}
+      {at && <span className="edge" style={{ width: 100 * at.share + '%' }} />}
     </>
   );
 }
 
-function Card({ view }: { view?: LiveView | null }) {
+/** The head of what takes the place of the sessions. */
+function Title({ back, title, children }: { back: () => void; title: string; children: ReactNode }) {
+  return (
+    <div className="title">
+      <button aria-label="返回会话列表" title="返回会话列表" onClick={back}><Icon id="chevron-left" /></button>
+      <b>{title}</b>
+      <span className="dim">{children}</span>
+    </div>
+  );
+}
+
+const named = (steps: Step[]) => steps.map((step) => step.text).filter(Boolean).join('、');
+
+/** What another app has to know to go on with a session. */
+function Handover({ task, closed, back }: { task: Task; closed: Tool[]; back: () => void }) {
+  const { parcel, note, to, ready, warning, hint, fill, copy } = useHandover(task, closed);
+  const { goal, steps, said, files } = parcel ?? { goal: null, steps: [], said: null, files: [] };
+  const rows = [
+    ['目标', goal],
+    ['已做', named(steps.filter((step) => step.stage === 'done'))],
+    ['还剩', named(steps.filter((step) => step.stage !== 'done'))],
+    // Without a list its last words tell the most.
+    ['最后说', !steps.length && said],
+    ['改过', files.slice(0, 2).map(leaf).join('、') + (files.length > 2 ? ` 等 ${files.length} 个文件` : '')],
+  ].filter(([, words]) => words);
+  return (
+    <div className="over">
+      <Title back={back} title={`把 ${leaf(task.project)} 交给 ${to}`}>来自 {shortNames[task.tool]}</Title>
+      {(!note || parcel) && (
+        <dl>
+          {rows.map(([title, words]) => <div key={title as string}><dt>{title}</dt><dd>{words}</dd></div>)}
+          {!rows.length && <div className="dim">{parcel ? '日志里没有找到你说过的话。' : '正在整理…'}</div>}
+        </dl>
+      )}
+      <div className="send">
+        {parcel?.app !== false && (
+          <button className="primary" aria-describedby="hint" disabled={!ready} onClick={fill}>填到 {to}</button>
+        )}
+        <button disabled={!ready} onClick={copy}>复制</button>
+      </div>
+      {(note || warning) && (
+        <p role="status" data-failed={note?.failed} data-warning={!note || undefined}>{note?.words ?? warning}</p>
+      )}
+      {hint && <p id="hint" role="status">{hint}</p>}
+    </div>
+  );
+}
+
+/** What happened while nobody was there. */
+function Summary({ view, away, back, hand }: {
+  view: LiveView; away: Away; back: () => void; hand: (task: Task) => void;
+}) {
+  return (
+    <div className="past">
+      <Title back={back} title={gone(away)}>用了 <b>{short(away.used.total)}</b></Title>
+      {away.tasks.slice(0, ROOM).map((task) => {
+        const { done, words, more } = outcome(task, view.now);
+        return (
+          <section key={keyOf(task)} data-key={keyOf(task)}>
+            <div className="space">
+              <span className="lead">{done ? <Icon id="checkmark" /> : <i className="dot" data-state={task.state} />}</span>
+              <b>{leaf(task.project)}</b>
+              <span className="dim">{[several(view) && shortNames[task.tool], task.name].filter(Boolean).join(' · ')}</span>
+              <span className={done ? undefined : 'doing'} data-state={done ? undefined : task.state}>{words}</span>
+            </div>
+            <div className="space dim">
+              <span>{more}</span>
+              {several(view) && stuck(task) && <button onClick={() => hand(task)} {...pass(task, view.closed)} />}
+              <span>{short(task.used.total)}</span>
+            </div>
+          </section>
+        );
+      })}
+      {away.tasks.length > ROOM && <div className="dim">还有 {away.tasks.length - ROOM} 个会话</div>}
+    </div>
+  );
+}
+
+function Card({ view, look, hand }: { view?: LiveView | null; look: () => void; hand: (task: Task) => void }) {
   const tasks = view?.tasks ?? [];
   const both = !!view && several(view);
   return (
@@ -182,6 +276,9 @@ function Card({ view }: { view?: LiveView | null }) {
       {/* What helpers use is in the main window. */}
       {tasks.slice(0, ROOM).map((task) => {
         const [m] = task.models;
+        const at = progress(task);
+        const left = at && !at.over ? at : undefined;
+        const passes = both && stuck(task);
         return (
           <section key={keyOf(task)} data-key={keyOf(task)} data-state={task.state}>
             <div className="space">
@@ -190,6 +287,15 @@ function Card({ view }: { view?: LiveView | null }) {
               <span className="dim">{both && shortNames[task.tool] + ' · '}{label(task, view!.now)}</span>
               <span className="doing" data-state={task.state}>{brief(task, view!.now)}</span>
             </div>
+            {(left || passes) && (
+              <div className="progress">
+                {left && <Bar steps={task.steps} />}
+                <div className="space">
+                  <span>{[left?.words, left?.text, halt(task, view!.now)].filter(Boolean).join(' · ') || '本轮没有做完'}</span>
+                  {passes && <button onClick={() => hand(task)} {...pass(task, view.closed)} />}
+                </div>
+              </div>
+            )}
             <div className="row">
               <span>
                 {m.model ?? '未知模型'}{' '}
@@ -206,6 +312,11 @@ function Card({ view }: { view?: LiveView | null }) {
         );
       })}
       {tasks.length > ROOM && <div className="row dim"><span>还有 {tasks.length - ROOM} 个会话</span></div>}
+      {view?.away && (
+        <button className="way" onClick={look}>
+          <span>{gone(view.away)}，用了 {short(view.away.used.total)}</span><Icon id="chevron-right" />
+        </button>
+      )}
       {view && (
         <footer>
           <span>今日 <b>{short(view.today.total)}</b></span>
@@ -248,12 +359,24 @@ function Island() {
   const about = warning ? undefined : waiting[0] ?? (notice || undefined);
   const [over, setOver] = useState(false);
   const [pinned, setPinned] = useState(() => localStorage.islandPinned === 'on');
-  const open = over || pinned;
-  const idle = !over && !about && !warning && !view?.tasks.some((t) => t.state === 'running');
+  // Whoever has been away gets the summary once, without asking for it.
+  const past = view?.away;
+  const [told, setTold] = useState<string>(localStorage.islandAway);
+  const back = !!past && past.to !== told && !!notify;
+  const pop = back && !quiet;
+  /** What the card shows in place of the sessions: a session to hand over, or the summary. */
+  const [panel, setPanel] = useState<'away' | Task>();
+  // There is nothing to sum up any more after a while. A session is as it was last seen.
+  const latest = (old: Task) => [...view?.tasks ?? [], ...past?.tasks ?? []].find((t) => keyOf(t) === keyOf(old)) ?? old;
+  const shown = panel === 'away' ? past && panel : panel && latest(panel);
+  const open = over || pinned || pop;
+  const idle = !over && !about && !warning && !pop && !view?.tasks.some((t) => t.state === 'running');
   const [away, setAway] = useState(false);
   const { shell, strip, card } = useShape(open, place);
   const held = useRef(false);
   const timer = useRef(0);
+  /** Where the card was before a click changed it, which can leave the pointer outside. */
+  const before = useRef<DOMRect>(undefined);
   /** What the line was about when the card took its place. */
   const aimed = useRef<{ at: number; key?: string }>({ at: 0 });
   useEffect(() => {
@@ -274,8 +397,46 @@ function Island() {
   }, []);
   useEffect(() => {
     // There is nothing to do about a failure but to know of it.
-    if (open) see((t) => t.state === 'failed');
-  }, [open, view]);
+    if (over || pinned) see((t) => t.state === 'failed');
+  }, [over, pinned, view]);
+  useEffect(() => {
+    if (pop) setPanel('away');
+    else if (back) tell();
+  }, [pop, back, past?.to]);
+  useEffect(() => {
+    // The time only runs while somebody could see it.
+    if (!pop || over || !place?.visible) return;
+    const timer = setTimeout(tell, STAY * 1000);
+    return () => clearTimeout(timer);
+  }, [pop, over, place?.visible, past?.to]);
+  useEffect(() => {
+    if (open) return;
+    // The next time it opens as usual. Until then it still has to fade out.
+    const timer = setTimeout(() => setPanel(undefined), 340);
+    return () => clearTimeout(timer);
+  }, [open]);
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      if (shell.current!.matches(':hover')) before.current = undefined;
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [panel]);
+
+  /** The summary does not come up again by itself. */
+  function tell() {
+    if (!back) return;
+    localStorage.islandAway = past.to;
+    setTold(past.to);
+    if (pinned) setPanel(undefined);
+  }
+
+  /** Asked for with a click. */
+  function show(next?: 'away' | Task) {
+    tell();
+    before.current = shell.current!.getBoundingClientRect();
+    setOver(true);
+    setPanel(next);
+  }
 
   /** These no longer need the line. */
   function see(which: (task: Task) => boolean) {
@@ -288,6 +449,7 @@ function Island() {
   /** To the window of a session, or else to what is known about it. */
   function go(key: string) {
     see((t) => keyOf(t) === key);
+    tell();
     setOver(false);
     invoke('jump', { key, details: true }).catch(() => invoke('island_open'));
   }
@@ -296,8 +458,15 @@ function Island() {
     clearTimeout(timer.current);
     timer.current = window.setTimeout(() => {
       if (to && !open) aimed.current = { at: Date.now(), key: strip.current!.dataset.key };
+      if (!to) tell();
       setOver(to);
     }, wait);
+  }
+  function leave({ clientX: x, clientY: y }: PointerEvent) {
+    const { left = 0, right = 0, top = 0, bottom = 0 } = before.current ?? {};
+    // Whoever has not moved away still needs a moment to get back to it.
+    const shrunk = x >= left && x < right && y >= top && y < bottom;
+    if (!held.current) aim(false, shrunk ? 6000 : 250);
   }
   async function press(e: PointerEvent) {
     const target = e.target as Element;
@@ -335,16 +504,16 @@ function Island() {
       style={{ backgroundColor: 'rgb(0 0 0 / ' + (prefs?.opacity ?? 100) + '%)' }}
       ref={shell}
       data-away={away || undefined}
-      onPointerEnter={() => aim(true, 200)}
-      onPointerLeave={() => { if (!held.current) aim(false, 250); }}
+      onPointerEnter={() => { before.current = undefined; aim(true, 200); }}
+      onPointerLeave={leave}
       onPointerDown={press}
       onContextMenu={(e) => e.preventDefault()}
     >
       <div id="strip" ref={strip} data-key={about && keyOf(about)}>
         <Line view={view} error={error} warning={warning} about={about} more={waiting.length - 1} />
       </div>
-      <div id="card" ref={card}>
-        <div id="tools">
+      <div id="card" ref={card} style={{ maxHeight: Math.min(HEIGHT, place?.room ?? HEIGHT) - 8 }}>
+        {!shown && <div id="tools">
           {notify?.enabled && (
             <button aria-label="免打扰" aria-pressed={quiet}
               title={!quiet ? '免打扰 1 小时，期间不弹通知'
@@ -359,8 +528,10 @@ function Island() {
           <button aria-label="隐藏灵动岛" title="隐藏灵动岛，可从托盘菜单恢复" onClick={() => invoke('island_hide')}>
             <Icon id="xmark" />
           </button>
-        </div>
-        <Card view={view} />
+        </div>}
+        {shown === 'away' ? <Summary view={view!} away={past!} back={() => show()} hand={show} />
+          : shown ? <Handover key={keyOf(shown)} task={shown} closed={view?.closed ?? []} back={() => show()} />
+          : <Card view={view} look={() => show('away')} hand={show} />}
       </div>
     </div>
   );

@@ -2,11 +2,11 @@ import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Icon, Mark, scaleLabel } from './Charts';
 import {
-  type Counts, type LiveView, type Quota, type Task, type Tool, type Totals,
+  type Counts, type LiveView, type Quota, type Step, type Task, type Tool, type Totals,
   effortLabel, leaf, num, path, shortNames, toolNames, tools,
 } from './model';
 import { asOf, details, historical, level, origins, percentLeft, quotaOf, windowName } from './quota';
-import { doing, keyOf, label, status, waits } from './sessions';
+import { doing, gone, keyOf, label, outcome, progress, status, waits } from './sessions';
 
 type Model = { tool: Tool; model: string | null };
 /** Which models hold the two colors of each tool. Free places are undefined. */
@@ -83,6 +83,11 @@ export function Remains({ quota, now }: { quota: Quota; now: string }) {
   );
 }
 
+/** One part for each step of a list. */
+export function Bar({ steps }: { steps: Step[] }) {
+  return <span className="steps" aria-hidden="true">{steps.map(({ stage }, i) => <i key={i} data-stage={stage} />)}</span>;
+}
+
 /** What one tool is doing and what it used. What it has left is a footnote that tells more when pointed at. */
 function AppCard({ view, tool }: { view: LiveView; tool: Tool }) {
   const offline = view.offline.includes(tool);
@@ -114,6 +119,53 @@ function AppCard({ view, tool }: { view: LiveView; tool: Tool }) {
         </div>
       </div>
     </section>
+  );
+}
+
+/** What happened while nobody was there, until it is put away. */
+function Summary({ view, open }: { view: LiveView; open: (task: Task) => void }) {
+  const [closed, setClosed] = useState<string>(localStorage.awayClosed);
+  const { away } = view;
+  if (!away || away.to === closed) return null;
+  return (
+    <section className="card past">
+      <div className="between">
+        <h2>{gone(away)}</h2>
+        <span>用了 <b>{num(away.used.total)}</b></span>
+        <button className="icon" aria-label="收起摘要" onClick={() => setClosed(localStorage.awayClosed = away.to)}>
+          <Icon id="xmark" />
+        </button>
+      </div>
+      {away.tasks.map((task) => {
+        const { done, words, more } = outcome(task, view.now);
+        return (
+          <button key={keyOf(task)} data-state={task.state} data-done={done || undefined}
+            title={path(task.project ?? '未知') + ' · 查看会话详情'} onClick={() => open(task)}>
+            {several(view) ? <Mark tool={task.tool} /> : <Icon id="folder-fill" />}
+            <b>{leaf(task.project)}</b>
+            <small>{[task.name, '用了 ' + num(task.used.total), more].filter(Boolean).join(' · ')}</small>
+            <span className="state">{words}</span>
+            <Icon id="chevron-right" />
+          </button>
+        );
+      })}
+    </section>
+  );
+}
+
+/** How far it is in its own list, unless that is done. */
+function Progress({ task }: { task: Task }) {
+  const at = progress(task);
+  return at && !at.over && (
+    <tr>
+      <td colSpan={4}>
+        <div className="progress">
+          <Bar steps={task.steps} />
+          <span>{at.words}</span>
+          {at.text && <span title={at.text}>{at.text}</span>}
+        </div>
+      </td>
+    </tr>
   );
 }
 
@@ -157,6 +209,7 @@ function Sessions({ view, paint, open }: { view: LiveView; paint: Paint; open: (
                 </button>
               </th>
             </tr>
+            <Progress task={task} />
             {task.models.map((m, i) => (
               <tr key={i && JSON.stringify([m.model, m.reasoning_effort])}>
                 <th scope="row" title={m.model ?? undefined}>
@@ -313,6 +366,7 @@ export function LivePage({ live: { view, colors, error }, busy, connect, open }:
           <div className="apps" data-both={several(view) || undefined}>
             {followed(view).map((tool) => <AppCard key={tool} view={view} tool={tool} />)}
           </div>
+          <Summary view={view} open={open} />
           <Sessions view={view} paint={paint} open={open} />
           <Minutes view={view} colors={colors} paint={paint} />
           {view.calls.length > 0 && <Calls view={view} paint={paint} />}

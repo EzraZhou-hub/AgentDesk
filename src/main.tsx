@@ -8,7 +8,7 @@ import { createRoot } from 'react-dom/client';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { Icon, Mark, Models, Spark, Trend } from './Charts';
 import { Events, Evidence, Files, Modal, SessionDetails } from './Details';
-import { LivePage, useLive } from './Live';
+import { LivePage, several, useLive } from './Live';
 import { keyOf } from './sessions';
 import { Settings, type Theme } from './Settings';
 import { Sources } from './Sources';
@@ -313,7 +313,8 @@ function App() {
   }, [system]);
   useEffect(() => {
     // Once it has left the list, the last that was known about it stays up.
-    const latest = (old: Task) => live.view?.tasks.find((t) => keyOf(t) === keyOf(old)) ?? old;
+    const all = [...live.view?.tasks ?? [], ...live.view?.away?.tasks ?? []];
+    const latest = (old: Task) => all.find((t) => keyOf(t) === keyOf(old)) ?? old;
     setSession((old) => old && { ...old, task: latest(old.task) });
   }, [live.view]);
   useEffect(() => {
@@ -745,6 +746,8 @@ function App() {
           key={keyOf(session.task)}
           task={session.task}
           now={live.view?.now ?? session.task.seen}
+          both={!!live.view && several(live.view)}
+          closed={live.view?.closed ?? []}
           reason={session.reason}
           close={() => setSession(undefined)}
           jump={() => jump(session.task)}

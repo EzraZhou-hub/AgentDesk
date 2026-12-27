@@ -151,10 +151,8 @@ fn encode(path: &Path) -> String {
         .collect()
 }
 
-/// The project a row belongs to. A session can move on to other folders, but its
-/// log stays with the one it was started in. Worktrees belong to their project.
-pub fn project(cwd: &str, log: &Path) -> String {
-    let cwd = Path::new(cwd);
+/// The folder that the log is named after, if this one is in it.
+fn home<'a>(cwd: &'a Path, log: &Path) -> Option<&'a Path> {
     let homes: Vec<_> = log
         .ancestors()
         .skip(1)
@@ -164,7 +162,26 @@ pub fn project(cwd: &str, log: &Path) -> String {
         let name = encode(dir);
         !name.is_empty() && homes.iter().any(|home| home.eq_ignore_ascii_case(&name))
     };
-    let root = cwd.ancestors().find(is_home).unwrap_or(cwd);
+    cwd.ancestors().find(is_home)
+}
+
+/// Where the work of a session goes on, if this folder tells. A worktree has
+/// files of its own.
+pub(crate) fn workplace(cwd: &str, log: &Path) -> Option<String> {
+    let cwd = Path::new(cwd);
+    let tree = cwd.ancestors().find(|dir| {
+        let parent = dir.parent();
+        parent.is_some_and(|parent| parent.ends_with(".claude/worktrees"))
+    });
+    let place = tree.or_else(|| home(cwd, log))?;
+    Some(place.to_string_lossy().into_owned())
+}
+
+/// The project a row belongs to. A session can move on to other folders, but its
+/// log stays with the one it was started in. Worktrees belong to their project.
+pub fn project(cwd: &str, log: &Path) -> String {
+    let cwd = Path::new(cwd);
+    let root = home(cwd, log).unwrap_or(cwd);
     let trees = root
         .ancestors()
         .find(|dir| dir.ends_with(".claude/worktrees"));

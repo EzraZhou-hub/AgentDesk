@@ -1,5 +1,5 @@
 //! The rows of Claude Code, and what it says itself of the sessions it has open.
-use super::{Call, Client, End, Failure, Pending, Session, State, Time, Turn};
+use super::{Call, Client, End, Failure, Pending, Session, State, Time, Turn, steps::Work};
 use crate::{
     Tool, Totals, Usage,
     claude::{self, NO_MODEL},
@@ -44,15 +44,16 @@ pub enum Program {
 /// What has to be remembered from one row to the next.
 #[derive(Default)]
 pub(super) struct Reader {
-    /// Whether the user wants to see what the session is called.
+    /// Whether the user wants to see what the session is called, and its steps.
     names: bool,
     cwd: Option<String>,
     /// The id of the latest answer.
     answer: Option<String>,
     /// The call that a helper ends with.
     handback: Option<String>,
-    /// Something that can lead to an answer without being a prompt.
-    cue: Option<Time>,
+    /// Something that can lead to an answer without being a prompt, and whether
+    /// that goes on with the work. After a command of the user it does not.
+    cue: Option<(Time, bool)>,
     /// When the user last answered a question or a plan.
     settled: Option<Time>,
 }
@@ -110,8 +111,14 @@ fn failure(row: &Value) -> Option<Failure> {
     )
 }
 
-fn blocks(content: &Value) -> &[Value] {
+pub(super) fn blocks(content: &Value) -> &[Value] {
     content.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+/// The text of a message, or the first one of several.
+pub(super) fn text(content: &Value) -> &str {
+    let first = || blocks(content).iter().find_map(|b| b["text"].as_str());
+    content.as_str().or_else(first).unwrap_or_default()
 }
 
 impl Session {
@@ -130,6 +137,7 @@ impl Session {
             }),
             parent: parent.map(str::to_owned),
             opened: created,
+            work: Work::new(names),
             reader: Reader {
                 names,
                 ..Reader::default()
@@ -195,8 +203,9 @@ impl Session {
         }
     }
 
-    fn start(&mut self, at: Time) {
+    fn start(&mut self, at: Time, goes_on: bool) {
         self.pending.clear();
+        self.work.begin(goes_on);
         self.reader.cue = None;
         if self.program == Program::Gone {
             self.program = Program::Unknown;
@@ -212,6 +221,7 @@ impl Session {
     /// Returns whether there was anything to end.
     fn end(&mut self, end: End) -> bool {
         self.pending.clear();
+        self.work.stop();
         let Some(turn) = self.open_turn() else {
             return false;
         };
@@ -221,10 +231,8 @@ impl Session {
 
     fn user(&mut self, row: &Value, at: Time) -> bool {
         let content = &row["message"]["content"];
-        let first = || blocks(content).iter().find_map(|b| b["text"].as_str());
-        let text = content.as_str().or_else(first).unwrap_or_default();
-        let text = text.trim_start();
-        if text.starts_with("[Request interrupted by user") {
+        let says = text(content).trim_start();
+        if says.starts_with("[Request interrupted by user") {
             return self.end(End::new(at, State::Interrupted));
         }
         let mut results = blocks(content)
@@ -234,6 +242,8 @@ impl Session {
         if results.peek().is_some() {
             for result in results {
                 let call = result["tool_use_id"].as_str().unwrap_or_default();
+                let worked = result["is_error"] != true;
+                self.work.result(call, worked, text(&result["content"]), at);
                 if self.pending.extract_if(.., |c| c.call == call).count() > 0 {
                     self.reader.settled = Some(at);
                 }
@@ -245,15 +255,17 @@ impl Session {
         }
         // Commands and notes of the program itself. Some of them are for the
         // model, which only its answer tells.
-        let note = row["isMeta"] == true
-            || row["isCompactSummary"] == true
-            || ["<command-", "<local-command-", "<bash-"]
-                .iter()
-                .any(|tag| text.starts_with(tag));
+        let command = ["<command-", "<local-command-", "<bash-"]
+            .iter()
+            .any(|tag| says.starts_with(tag));
+        let note = command || row["isMeta"] == true || row["isCompactSummary"] == true;
         if !note {
-            self.start(at);
+            // Something that it left to itself is ready. The work goes on.
+            self.start(at, says.starts_with("<task-notification>"));
         } else if self.open_turn().is_none() {
-            self.reader.cue = Some(at);
+            // What a command stands for comes as a note as well.
+            let goes_on = !command && self.reader.cue.is_none_or(|(_, goes_on)| goes_on);
+            self.reader.cue = Some((at, goes_on));
         }
         false
     }
@@ -287,7 +299,10 @@ impl Session {
             match (self.reader.cue, &mut self.turn) {
                 // Something kept it from ending there.
                 (None, Some(turn)) => turn.end = None,
-                (cue, _) => self.start(cue.unwrap_or(at)),
+                (cue, _) => {
+                    let (at, goes_on) = cue.unwrap_or((at, false));
+                    self.start(at, goes_on);
+                }
             }
         }
         self.model = label(&message["model"]);
@@ -302,6 +317,7 @@ impl Session {
             let Some(call) = label(&block["id"]).filter(|_| block["type"] == "tool_use") else {
                 continue;
             };
+            self.work.claude(block, at);
             let state = match block["name"].as_str() {
                 Some("AskUserQuestion") => State::Asking,
                 Some("ExitPlanMode") => State::Approval,
