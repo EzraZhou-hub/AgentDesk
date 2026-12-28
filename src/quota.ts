@@ -23,6 +23,15 @@ export function moment(time: string, now: string, brief = false) {
   return day + ' ' + clock;
 }
 
+/** The day of a time, the way people speak of it. */
+export function dayOf(time: string, now: string) {
+  const [day, today] = [time, now].map((t) => new Date(t).setHours(0, 0, 0, 0));
+  // Some days have 23 or 25 hours.
+  const past = Math.round((today - day) / 86400000);
+  const d = new Date(time);
+  return ['今天', '昨天'][past] ?? `${d.getMonth() + 1} 月 ${d.getDate()} 日 周${'日一二三四五六'[d.getDay()]}`;
+}
+
 /** When a window starts over. A time that was worked out says so. */
 export const resetAt = ({ resets, estimated }: QuotaWindow, now: string, brief = false) =>
   resets && (estimated ? '约 ' : '') + moment(resets, now, brief);

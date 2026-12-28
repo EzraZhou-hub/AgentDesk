@@ -37,7 +37,6 @@ import {
 } from './model';
 
 const names = { live: '实时监测', overview: '用量概览', events: '事件明细', files: '数据源' };
-const navigation = { live: 'bolt', overview: 'grid', events: 'list-bullet', files: 'folder' };
 const metrics = [
   ['total', '总用量', 'chart-bar'],
   ['input', '输入', 'arrow-down-right'],
@@ -63,10 +62,10 @@ function Summary({ data, days, open }: { data: Result; days: string[]; open: () 
     cached_input: '占输入 ' + percent(usage.cached_input, usage.input),
   };
   return (
-    <div className="metrics">
+    <div className="metrics card">
       {metrics.map(([key, title, icon]) => (
         <button
-          className={'card metric ' + key}
+          className={'metric ' + key}
           key={key}
           onClick={open}
           title={title + ' · ' + num(usage[key]) + ' Tokens，查看已纳入事件'}
@@ -262,7 +261,7 @@ function App() {
   const [autoStart, setAutoStart] = useState(() => localStorage.codexAutoStart !== 'off');
   const [progress, setProgress] = useState<[tool: Tool, done: number, all: number]>();
   const [event, setEvent] = useState<Row>();
-  const [session, setSession] = useState<{ task: Task; reason?: string | null }>();
+  const [session, setSession] = useState<{ task: Task; reason?: string | null; over?: boolean }>();
   const [confirm, setConfirm] = useState(false);
   const live = useLive();
   const days = useMemo(() => dates(end, range), [end, range]);
@@ -440,7 +439,7 @@ function App() {
     <div className="layout">
       <aside>
         <div className="brand">
-          <img src="/agentdesk.png" width="38" height="38" alt="" />
+          <img src="/agentdesk.png" width="44" height="44" alt="" />
           <span>AgentDesk</span>
         </div>
         <nav aria-label="主导航">
@@ -448,15 +447,16 @@ function App() {
             <button
               key={k}
               title={names[k]}
+              aria-label={names[k]}
               aria-current={section === k ? 'page' : undefined}
               onClick={() => nav(k)}
             >
-              <Icon id={navigation[k] + (section === k && k !== 'events' ? '-fill' : '')} />
+              <img src={`/icons/${k}.png`} width="26" height="26" alt="" />
               <span>{names[k]}</span>
             </button>
           ))}
         </nav>
-        <section className="sideSource">
+        <section className="sideSource" aria-label="当前数据源">
           <small>当前数据源</small>
           <button className="sourceInfo" onClick={() => nav('files')} title={source + ' · 查看数据源'} aria-label="查看数据源">
             <Icon id="tray" />
@@ -490,7 +490,7 @@ function App() {
             <span>{dark ? '浅色模式' : '深色模式'}</span>
           </button>
           <button title="设置" aria-label="设置" onClick={() => setSettings(true)}>
-            <Icon id="gear" />
+            <Icon id="gear-fill" />
             <span>设置</span>
           </button>
           <div title="仅在本机处理">
@@ -500,7 +500,7 @@ function App() {
         </div>
       </aside>
       <main>
-        <header>
+        <header className={section === 'live' ? 'liveHeader' : undefined}>
           <div>
             <h1>{names[section]}</h1>
             {data && (
@@ -563,7 +563,7 @@ function App() {
               </>
             )}
             {section !== 'live' ? refresh : (
-              <span className="connection" data-connected={connected}>
+              <span className="connection" role="status" data-connected={connected}>
                 {connected ? '监测中' : live.error ? '正在重试' : '未监测'}
               </span>
             )}
@@ -628,7 +628,7 @@ function App() {
             </button>
           </div>
         )}
-        {section === 'live' && <LivePage live={live} busy={busy} connect={update} open={(task) => setSession({ task })} />}
+        {section === 'live' && <LivePage live={live} busy={busy} connect={update} open={(task, over) => setSession({ task, over })} />}
         {section !== 'live' && data && r && (
           <>
             {section === 'overview' && (
@@ -678,7 +678,7 @@ function App() {
                   </>
                 ) : (
                   <section className="card empty" data-total={r.confirmed.total}>
-                    <Icon id="tray" />
+                    <img src="/agentdesk.png" width="88" height="88" alt="" />
                     <h2>{!sources.length ? '尚未加载日志' : data.files ? '当前范围没有可确认的用量' : '目录中没有 JSONL 文件'}</h2>
                     <p>{!sources.length ? '自动查找本机的 Claude Code 和 Codex 会话，或选择存放 JSONL 日志的文件夹。'
                       : data.files ? '试试更改统计周期或筛选条件。' : '请选择包含会话日志的文件夹。'}</p>
@@ -726,11 +726,11 @@ function App() {
             {section !== 'overview' && data.count > 10 && (
               <div className="pagination">
                 <button disabled={!page} onClick={() => setPage(page - 1)}>
-                  上一页
+                  <Icon id="chevron-left" />上一页
                 </button>
                 {page + 1} / {Math.ceil(data.count / 10)}
                 <button disabled={(page + 1) * 10 >= data.count} onClick={() => setPage(page + 1)}>
-                  下一页
+                  下一页<Icon id="chevron-right" />
                 </button>
               </div>
             )}
@@ -749,6 +749,7 @@ function App() {
           both={!!live.view && several(live.view)}
           closed={live.view?.closed ?? []}
           reason={session.reason}
+          over={session.over}
           close={() => setSession(undefined)}
           jump={() => jump(session.task)}
           events={(id) => {

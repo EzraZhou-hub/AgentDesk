@@ -194,6 +194,21 @@ fn elapsed(time: TimeDelta) -> String {
     }
 }
 
+/// The same in words, as in sessions.ts.
+fn span(time: TimeDelta) -> String {
+    let minutes = time.num_minutes().max(0);
+    let (days, hours) = (minutes / 1440, minutes / 60);
+    let (whole, rest) = match (days, hours) {
+        (0, 0) => return format!("{minutes} 分钟"),
+        (0, _) => (format!("{hours} 小时"), (minutes % 60, "分钟")),
+        _ => (format!("{days} 天"), (hours % 24, "小时")),
+    };
+    match rest {
+        (0, _) => whole,
+        (n, unit) => format!("{whole} {n} {unit}"),
+    }
+}
+
 /// Windows refuses tags of more than 64 characters.
 fn tag(id: &str) -> String {
     let letters = id
@@ -352,7 +367,7 @@ fn reason(task: &Task, now: Time) -> Option<String> {
             Failure::Busy => "服务繁忙".into(),
             Failure::Other => return None,
         },
-        Doing::Stalled => format!("{} 分钟没有新记录", (now - task.since).num_minutes()),
+        Doing::Stalled => format!("{}没有新记录", span(now - task.since)),
         Doing::Finished => format!("用时 {}", elapsed(task.since - task.started?)),
         _ => return None,
     })
@@ -751,8 +766,20 @@ pub mod tests {
         for unknown in [None, Some(Failure::Other)] {
             assert_eq!(says(failed(unknown, None)).as_deref(), Some("本轮失败"));
         }
-        let words = "可能已中断，37 分钟没有新记录";
-        assert_eq!(says(task(State::Stalled)).as_deref(), Some(words));
+        for (minutes, silent) in [
+            (37, "37 分钟"),
+            (60, "1 小时"),
+            (20 * 60 + 12, "20 小时 12 分钟"),
+            (48 * 60 + 5, "2 天"),
+            (75 * 60, "3 天 3 小时"),
+        ] {
+            let stalled = Task {
+                since: now - TimeDelta::minutes(minutes),
+                ..task(State::Stalled)
+            };
+            let words = format!("可能已中断，{silent}没有新记录");
+            assert_eq!(says(stalled), Some(words));
+        }
         let words = "本轮被中断";
         assert_eq!(says(task(State::Interrupted)).as_deref(), Some(words));
         for state in [State::Running, State::Asking, State::Finished] {

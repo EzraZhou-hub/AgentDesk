@@ -14,14 +14,19 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sources::Sources;
 use std::{
+    cmp::Reverse,
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tauri::{State, ipc::Channel};
+use tauri::{AppHandle, Manager, State, ipc::Channel};
 
 mod sources;
+
+/// How far back sessions can be looked up. Codex compresses a log that nothing
+/// was added to for this long, and no subscription window is longer.
+const WEEK: TimeDelta = TimeDelta::days(7);
 
 /// The folder that holds the logs of a tool.
 type Root = (Tool, PathBuf);
@@ -66,6 +71,10 @@ pub struct Desk {
     sources: Arc<Mutex<Sources>>,
     task: Mutex<Option<Cancel>>,
     latest: Arc<Mutex<Latest>>,
+    /// Those that know the sessions of the last week. Empty until somebody asks.
+    week: Mutex<Vec<Watched>>,
+    /// What they said when they were asked last.
+    known: Mutex<Vec<Task>>,
 }
 impl Desk {
     /// A hidden island may have its WebView timers throttled. Wake it directly
@@ -86,18 +95,31 @@ impl Desk {
 
     /// By its id, or by its log if it has none, as in sessions.ts.
     pub fn task(&self, key: &str) -> Option<Task> {
-        let latest = self.latest.lock().unwrap();
-        let Some(Ok(Some(shot))) = &latest.result else {
-            return None;
-        };
-        let away = shot.away.iter().flat_map(|away| &away.tasks);
-        let mut tasks = shot.view.live.tasks.iter().chain(away.map(|did| &did.task));
         let same = |t: &&Task| match (&t.id, &t.log) {
             (Some(id), _) => id == key,
             (None, Some(log)) => log.to_string_lossy() == key,
             _ => false,
         };
-        tasks.find(same).cloned()
+        let latest = self.latest.lock().unwrap();
+        let shot = match &latest.result {
+            Some(Ok(Some(shot))) => Some(shot),
+            _ => None,
+        };
+        let now = shot.iter().flat_map(|shot| &shot.view.live.tasks);
+        let away = shot.iter().flat_map(|shot| &shot.away);
+        let away = away.flat_map(|away| &away.tasks).map(|did| &did.task);
+        let known = self.known.lock().unwrap();
+        now.chain(away).chain(known.iter()).find(same).cloned()
+    }
+
+    /// Every session of the last week, the latest first. The first time it
+    /// reads all their logs, later on only what was added.
+    pub fn week(&self, names: bool, now: DateTime<Local>) -> Result<Vec<Task>, String> {
+        let roots = roots(&self.sources.lock().unwrap());
+        let mut watched = self.week.lock().unwrap();
+        let tasks = last_week(&mut watched, &roots, names, now).map_err(|e| e.to_string())?;
+        self.known.lock().unwrap().clone_from(&tasks);
+        Ok(tasks)
     }
 
     pub fn new(data: PathBuf, skip_scan: bool, notify: Arc<Notify>) -> io::Result<Self> {
@@ -107,6 +129,8 @@ impl Desk {
             sources: Arc::default(),
             task: Mutex::default(),
             latest: Arc::default(),
+            week: Mutex::default(),
+            known: Mutex::default(),
         };
         // WebView timers can be suspended while the main window is hidden.
         let connected = Arc::downgrade(&desk.sources);
@@ -237,16 +261,14 @@ fn open(
     Ok(monitor.with_plan(Plan::new(places, answers)))
 }
 
-/// Follow the connected folders. Nothing is watched while there is none. Only
-/// if no folder can be read at all is that an error.
-fn watch(
+/// Keep up with the connected folders. Returns the tools whose logs cannot be
+/// read. Only if that goes for all of them is it an error.
+fn follow(
     watched: &mut Vec<Watched>,
     roots: &[Root],
     open: impl Fn(&Root) -> io::Result<Monitor>,
-    names: bool,
-    away: &Watch,
-    now: DateTime<Local>,
-) -> io::Result<Option<(Shot, News)>> {
+    look: impl Fn(&mut Monitor) -> io::Result<()>,
+) -> io::Result<Vec<Tool>> {
     watched.retain(|w| roots.iter().any(|root| w.follows(root)));
     let mut offline = Vec::new();
     let mut problem = None;
@@ -262,18 +284,57 @@ fn watch(
                 })
             }),
         };
-        let polled = looked.and_then(|w| {
-            w.monitor.show_names(names);
-            w.monitor.remember(away.left(now));
-            w.monitor.poll(now)
-        });
-        if let Err(e) = polled {
+        if let Err(e) = looked.and_then(|w| look(&mut w.monitor)) {
             offline.push(root.0);
             problem = Some(e);
         }
     }
-    if offline.len() == roots.len() {
-        return problem.map_or(Ok(None), Err);
+    match problem {
+        Some(e) if offline.len() == roots.len() => Err(e),
+        _ => Ok(offline),
+    }
+}
+
+/// Every session of the last week, the latest first.
+fn last_week(
+    watched: &mut Vec<Watched>,
+    roots: &[Root],
+    names: bool,
+    now: DateTime<Local>,
+) -> io::Result<Vec<Task>> {
+    let from = now - WEEK;
+    let open = |(tool, root): &Root| Monitor::open(root, *tool);
+    follow(watched, roots, open, |monitor| {
+        monitor.show_names(names);
+        monitor.remember(Some(from));
+        monitor.catch_up(now)
+    })?;
+    let monitors: Vec<_> = watched.iter().map(|w| &w.monitor).collect();
+    let past = live::away(&monitors, (from, now), now).tasks.into_iter();
+    // A helper that is left alone leads nowhere.
+    let tasks = past.map(|did| did.task).filter(|t| t.id.is_some());
+    let mut tasks: Vec<_> = tasks.collect();
+    tasks.sort_by_key(|t| Reverse(t.since));
+    Ok(tasks)
+}
+
+/// What the pages see of the connected folders, and what is new. Nothing while
+/// there is none.
+fn watch(
+    watched: &mut Vec<Watched>,
+    roots: &[Root],
+    open: impl Fn(&Root) -> io::Result<Monitor>,
+    names: bool,
+    away: &Watch,
+    now: DateTime<Local>,
+) -> io::Result<Option<(Shot, News)>> {
+    let offline = follow(watched, roots, open, |monitor| {
+        monitor.show_names(names);
+        monitor.remember(away.left(now));
+        monitor.poll(now)
+    })?;
+    if roots.is_empty() {
+        return Ok(None);
     }
     let monitors: Vec<_> = watched.iter().map(|w| &w.monitor).collect();
     let view = live::view(&monitors, now);
@@ -317,6 +378,25 @@ pub async fn live(state: State<'_, Desk>) -> Result<Value, String> {
         Some(Err(e)) => Err(e.clone()),
         _ => Ok(Value::Null),
     }
+}
+
+/// The sessions of the last week, for whoever looks for one of them.
+#[derive(Serialize)]
+pub struct Week {
+    /// Whether the user wants to see what they are called.
+    names: bool,
+    tasks: Vec<Task>,
+}
+
+#[tauri::command]
+pub async fn week(app: AppHandle) -> Result<Week, String> {
+    let read = move || {
+        let names = app.state::<Arc<Notify>>().names();
+        let tasks = app.state::<Desk>().week(names, Local::now())?;
+        Ok(Week { names, tasks })
+    };
+    let read = tauri::async_runtime::spawn_blocking(read);
+    read.await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -747,6 +827,144 @@ mod tests {
         assert_eq!(seen["away"]["tasks"][0]["id"], "a");
         assert_eq!(seen["away"]["tasks"][0]["used"]["total"], 100);
         assert_eq!(seen["away"]["used"]["total"], 100);
+    }
+
+    /// The name of a log, what its first row adds, and its events by their age
+    /// in hours.
+    type Log<'a> = (&'a str, Value, &'a [(i64, Value)]);
+
+    /// A folder with logs of Codex.
+    fn logs(dir: &Path, now: DateTime<Local>, logs: &[Log]) {
+        std::fs::create_dir_all(dir).unwrap();
+        for (name, more, events) in logs {
+            let row = |hours: i64, kind: &str, payload: &Value| {
+                let time = (now - TimeDelta::hours(hours)).to_rfc3339();
+                json!({"timestamp": time, "type": kind, "payload": payload}).to_string() + "\n"
+            };
+            let mut meta = json!({"id": name});
+            let fields = more.as_object().unwrap().clone();
+            meta.as_object_mut().unwrap().extend(fields);
+            let first = row(events[0].0, "session_meta", &meta);
+            let events = events
+                .iter()
+                .map(|(at, event)| row(*at, "event_msg", event));
+            let rows: Vec<_> = [first].into_iter().chain(events).collect();
+            std::fs::write(dir.join(format!("{name}.jsonl")), rows.concat()).unwrap();
+        }
+    }
+
+    fn begun() -> Value {
+        json!({"type": "task_started", "turn_id": "t"})
+    }
+
+    fn ended(error: Value) -> Value {
+        json!({"type": "task_complete", "turn_id": "t", "error": error})
+    }
+
+    fn no_quota() -> Value {
+        ended(json!({"codex_error_info": "usage_limit_exceeded", "message": "secret-5967"}))
+    }
+
+    #[test]
+    fn the_sessions_of_the_last_week_are_read_when_asked_for() {
+        let base = tempfile::tempdir().unwrap();
+        let now = Local::now();
+        let codex = base.path().join("codex");
+        let aborted = json!({"type": "turn_aborted", "turn_id": "t"});
+        logs(
+            &codex,
+            now,
+            &[
+                (
+                    "done",
+                    json!({}),
+                    &[(80, begun()), (72, ended(Value::Null))],
+                ),
+                (
+                    "old",
+                    json!({}),
+                    &[(171, begun()), (170, ended(Value::Null))],
+                ),
+                ("quota", json!({}), &[(26, begun()), (25, no_quota())]),
+                ("silent", json!({}), &[(49, begun()), (48, begun())]),
+                ("fresh", json!({}), &[(1, begun()), (0, ended(Value::Null))]),
+                (
+                    "helper",
+                    json!({"parent_thread_id": "gone"}),
+                    &[(5, begun()), (4, ended(Value::Null))],
+                ),
+            ],
+        );
+        // All folders are in one list, by the time.
+        let other = base.path().join("more");
+        logs(
+            &other,
+            now,
+            &[("stopped", json!({}), &[(31, begun()), (30, aborted)])],
+        );
+        let roots = [(Tool::Codex, codex.clone()), (Tool::Codex, other)];
+        let mut watched = Vec::new();
+        let mut look = |roots: &[Root], now| {
+            let tasks = last_week(&mut watched, roots, false, now).ok()?;
+            let known = tasks.into_iter().map(|t| (t.id.unwrap(), t.state));
+            Some(known.collect::<Vec<_>>())
+        };
+        let known = |known: &[(&str, Doing)]| {
+            let known = known.iter().map(|(id, state)| (id.to_string(), *state));
+            Some(known.collect::<Vec<_>>())
+        };
+        let first = known(&[
+            ("fresh", Doing::Finished),
+            ("quota", Doing::Failed),
+            ("stopped", Doing::Interrupted),
+            ("silent", Doing::Stalled),
+            ("done", Doing::Finished),
+        ]);
+        assert_eq!(look(&roots, now), first);
+        // What came since then is taken in, and what is a week old goes.
+        let later = now + TimeDelta::hours(100);
+        logs(&codex, later, &[("quota", json!({}), &[(3, begun())])]);
+        let second = known(&[
+            ("quota", Doing::Stalled),
+            ("fresh", Doing::Finished),
+            ("stopped", Doing::Interrupted),
+            ("silent", Doing::Stalled),
+        ]);
+        assert_eq!(look(&roots, later), second);
+        // One folder that cannot be read does not hide the other.
+        let gone = (Tool::Claude, base.path().join("gone"));
+        let more = [roots[1].clone(), gone.clone()];
+        let third = known(&[("stopped", Doing::Interrupted)]);
+        assert_eq!(look(&more, later), third);
+        assert_eq!(look(&[gone], later), None);
+        assert_eq!(look(&[], later), known(&[]));
+    }
+
+    #[test]
+    fn a_session_of_yesterday_can_be_asked_for_once_it_was_shown() {
+        let base = tempfile::tempdir().unwrap();
+        let notify = Notify::load(base.path(), true);
+        let desk = Desk::new(base.path().join("data"), true, notify.clone()).unwrap();
+        let root = base.path().join("sessions");
+        let now = Local::now();
+        let quota = [(26, begun()), (25, no_quota())];
+        logs(&root, now, &[("quota", json!({}), &quota)]);
+        *desk.sources.lock().unwrap() = vec![source(Tool::Codex, &root, false)];
+        assert!(desk.task("quota").is_none());
+        let shown = desk.week(false, now).unwrap();
+        let task = desk.task("quota").unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(
+            (task.id.as_deref(), task.state),
+            (Some("quota"), Doing::Failed)
+        );
+        assert_eq!(task.since, shown[0].since);
+        assert!(task.log.unwrap().ends_with("quota.jsonl"));
+        // It is no news.
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(!desk.busy());
+        let told: Vec<_> = notify.take_inbox().unwrap().try_iter().collect();
+        assert!(told.iter().all(|news| news.alerts.is_empty()));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { Icon } from './Charts';
+import { Icon, Mark } from './Charts';
 import { type Connection, type Quota, type Tool, num, path, toolNames } from './model';
 import { origins } from './quota';
 
@@ -17,8 +17,8 @@ function Details({ connection: { tool, files, scanned_at, cache }, quotas }: {
   const { counts, bindings: [{ selected, resolved }] } = cache;
   const quota = quotas?.find((q) => q.tool === tool);
   return (
-    <>
-      <h3>{toolNames[tool]} · {num(files)} 份文件</h3>
+    <section className="sourceDetail">
+      <h3><Mark tool={tool} />{toolNames[tool]} · {num(files)} 份文件</h3>
       <dl>
         {[
           ['日志源', path(resolved)],
@@ -35,7 +35,7 @@ function Details({ connection: { tool, files, scanned_at, cache }, quotas }: {
           </div>
         ))}
       </dl>
-    </>
+    </section>
   );
 }
 
@@ -61,7 +61,11 @@ export function Sources({ connected, quotas, data, busy, autoStart, setAutoStart
           选择目录
         </button>
       </div>
-      {connected.map((c) => <Details key={c.tool} connection={c} quotas={quotas} />)}
+      {connected.length > 0 && (
+        <div className="sourceDetails">
+          {connected.map((c) => <Details key={c.tool} connection={c} quotas={quotas} />)}
+        </div>
+      )}
       <dl>
         <div>
           <dt>数据目录</dt>
@@ -69,10 +73,10 @@ export function Sources({ connected, quotas, data, busy, autoStart, setAutoStart
         </div>
       </dl>
       <div className="tools">
-        <button disabled={busy} onClick={() => update('auto')}>自动识别</button>
+        <button disabled={busy} onClick={() => update('auto')}><Icon id="magnifier" />自动识别</button>
         {connected.length > 0 && (
           <>
-            <button disabled={busy} onClick={() => update('rebuild')}>重建缓存</button>
+            <button disabled={busy} onClick={() => update('rebuild')}><Icon id="arrow-clockwise" />重建缓存</button>
             <button disabled={busy} className="danger" onClick={clear}>清空缓存</button>
           </>
         )}

@@ -336,6 +336,22 @@ fn many_idle_logs_are_checked_in_batches() {
 }
 
 #[test]
+fn catching_up_leaves_no_idle_log_for_later() {
+    let mut case = Case::new();
+    let now = noon();
+    let name = |i| format!("{i:03}.jsonl");
+    for i in 0..600 {
+        Codex::create(&case.root, &name(i), now - TimeDelta::days(9));
+    }
+    case.monitor.catch_up(now).unwrap();
+    for i in [0, 299, 300, 301, 599] {
+        Codex::resume(&case.root.join(name(i)), now, 0).start("t1", "gpt-x");
+    }
+    case.monitor.catch_up(now).unwrap();
+    assert_eq!(case.monitor.view(now).live.tasks.len(), 5);
+}
+
+#[test]
 fn archives_and_other_files_are_left_alone() {
     let mut case = Case::new();
     let now = noon();

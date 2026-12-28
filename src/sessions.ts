@@ -101,7 +101,7 @@ export function status(
 ) {
   const ms = Date.parse(now) - Date.parse(task.since);
   const minutes = Math.floor(ms / 60000);
-  const ago = minutes < 1 ? '刚刚' : minutes + ' 分钟前';
+  const ago = minutes < 1 ? '刚刚' : minutes < 60 ? minutes + ' 分钟前' : moment(task.since, now) + ' ';
   const reason = why(task, now);
   const call = busyWith(task, now);
   switch (task.state) {
@@ -110,7 +110,7 @@ export function status(
     case 'asking': return '等你回答 ' + elapsed(ms);
     case 'failed': return ago + '失败' + (reason ? ' · ' + reason : '');
     case 'running': return (call ? call + ' · 本轮 ' : '正在调用 ') + elapsed(ms);
-    case 'stalled': return `可能已中断 · ${minutes} 分钟没有新记录`;
+    case 'stalled': return `可能已中断 · ${span(ms)}没有新记录`;
     case 'interrupted': return ago + '中断';
     case 'finished': return ago + '结束';
     case 'idle': return ago + '有调用';
@@ -127,8 +127,24 @@ export function brief(task: Task, now: string) {
 
 /** What else there is to say about one that stopped by itself. */
 export function halt({ state, since, resets }: Task, now: string) {
-  if (state === 'stalled') return Math.floor((Date.parse(now) - Date.parse(since)) / 60000) + ' 分钟没有新记录';
+  if (state === 'stalled') return span(Date.parse(now) - Date.parse(since)) + '没有新记录';
   return state === 'failed' && resets ? moment(resets, now) + ' 重置' : '';
+}
+
+/** How a session was left. A list that is in order of time has that in a place of its own. */
+export function ending(task: Task) {
+  const at = progress(task);
+  switch (task.state) {
+    case 'approval': return task.tool === 'claude' ? '等你批准' : '可能在等你批准';
+    case 'asking': return '等你回答';
+    case 'failed': return task.failure && reasons[task.failure] || '失败';
+    case 'stalled': return '可能已中断';
+    case 'interrupted': return '已中断';
+    case 'running': return '正在调用';
+    case 'idle': return '只有调用记录';
+    // Only its own list can say that it is done. The end of a turn does not mean that much.
+    case 'finished': return !at ? '本轮结束' : at.over ? '做完了' : at.words;
+  }
 }
 
 /** How a session came out, for someone who was not there. */
@@ -138,12 +154,7 @@ export function outcome(task: Task, now: string) {
   const join = (...parts: (string | false | undefined)[]) => parts.filter(Boolean).join('，');
   if (task.state !== 'finished') return { done: false, words: brief(task, now), more: join(at?.words, files) };
   const took = task.started && elapsed(Date.parse(task.since) - Date.parse(task.started));
-  return {
-    // Only its own list can say so. The end of a turn does not mean that much.
-    done: !!at?.over,
-    words: !at ? '本轮结束' : at.over ? '做完了' : at.words,
-    more: join(files, took ? '用时 ' + took : undefined),
-  };
+  return { done: !!at?.over, words: ending(task), more: join(files, took ? '用时 ' + took : undefined) };
 }
 export const gone = ({ from, to }: Away) => '你离开了 ' + span(Date.parse(to) - Date.parse(from));
 

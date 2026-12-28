@@ -200,6 +200,12 @@ export type LiveView = {
   chart: { tool: Tool; model: string | null; minutes: number[] }[];
   calls: { tool: Tool; time: string; project: string | null; model: string | null; usage: Counts }[];
 };
+/** Every session of the last seven days, the latest first. */
+export type Week = {
+  /** Whether the user wants to see what they are called. */
+  names: boolean;
+  tasks: Task[];
+};
 export type Section = 'live' | 'overview' | 'events' | 'files';
 export type Dimension = 'project' | 'model' | 'session';
 export type Filters = Partial<Record<Dimension, string | null> & { day: string }>;

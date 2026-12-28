@@ -1,6 +1,6 @@
 import './fd/icons.js';
 import './island.css';
-import { type PointerEvent, type ReactNode, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
+import { type CSSProperties, type PointerEvent, type ReactNode, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { Icon } from './Charts';
@@ -16,13 +16,21 @@ const WIDTH = 800;
 const HEIGHT = 600;
 /** Sessions that the card has room for. */
 const ROOM = 5;
+/** Others that the line has room for. */
+const OTHERS = 3;
 /** Seconds that a summary stays up when nobody points at it. */
 const STAY = 12;
+/** Milliseconds that the pointer has to rest on the line before the card opens. */
+const REST = 450;
 
 type Place = {
   docked: boolean; up: boolean; left: number; right: number; room: number; visible: boolean; settings: IslandSettings;
 };
 type Rect = [x: number, y: number, width: number, height: number];
+/** From the least to the most: a line, a few words that it says by itself, everything. */
+type Look = 'strip' | 'notice' | 'card';
+/** How long each of them takes to get into shape, in milliseconds, as in island.css. */
+const TIME = { strip: 400, notice: 670, card: 480 };
 
 const digits = new Intl.NumberFormat('en', {
   notation: 'compact', minimumSignificantDigits: 3, maximumSignificantDigits: 3,
@@ -35,83 +43,119 @@ function short(n?: number | null) {
 const percent = (part?: number | null, all = 1) =>
   part == null || !all ? '—' : Math.round((100 * part) / all) + '%';
 const since = (time: string) => elapsed(Date.now() - Date.parse(time));
+/** How long its last turn was. */
+const took = (task: Task) => elapsed(Date.parse(task.since) - Date.parse(task.started ?? task.since));
 /** One state of one session, which the user has seen or not. */
 const mark = (task: Task) => [keyOf(task), task.state, task.since].join('|');
+/** The session that a part of the island leads to. */
+const keyAt = (part: Element | null) => part?.closest<HTMLElement>('[data-key]')?.dataset.key;
 
-/** The latest news of a kind, for as long as it gets the line. */
-function useNews<T>(view: LiveView | null | undefined, kind: (alert: Alert) => T | false | undefined, seconds: number) {
+/** Hear of everything that happens from now on, once. */
+function useAlerts(view: LiveView | null | undefined, hear: (alerts: Alert[]) => void) {
   const last = useRef<string>(undefined);
-  const [news, setNews] = useState<{ about: T; until: number }>();
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!view) return;
     // What came before the page did is old.
     const since = Date.parse(last.current ?? view.now);
     last.current = view.now;
-    for (const alert of view.alerts) {
-      const about = Date.parse(alert.at) > since && kind(alert);
-      if (about && seconds) setNews({ about, until: Date.now() + seconds * 1000 });
-    }
+    const alerts = view.alerts.filter((alert) => Date.parse(alert.at) > since);
+    if (alerts.length) hear(alerts);
   }, [view]);
-  useEffect(() => {
-    if (!news) return;
-    const timer = setTimeout(() => setNews(undefined), news.until - Date.now());
-    return () => clearTimeout(timer);
-  }, [news]);
-  return news?.about;
 }
 
-/** Fit the island around its line or its card. */
-function useShape(open: boolean, place?: Place) {
+/** Something that is over after some seconds. They do not run out while somebody is pointing at it. */
+function useMoment<T>(kept?: T) {
+  const [now, setNow] = useState<{ what: T; until: number }>();
+  const stays = now && now.what === kept;
+  useEffect(() => {
+    if (!now || stays) return;
+    const timer = setTimeout(() => setNow(undefined), Math.max(600, now.until - Date.now()));
+    return () => clearTimeout(timer);
+  }, [now, stays]);
+  const set = (what?: T, seconds = 0) =>
+    setNow(what === undefined ? undefined : { what, until: Date.now() + seconds * 1000 });
+  return [now?.what, set] as const;
+}
+
+/** Fit the island around what it shows. */
+function useShape(look: Look, near: boolean, place?: Place) {
   const shell = useRef<HTMLDivElement>(null);
+  const rim = useRef<HTMLDivElement>(null);
+  const fill = useRef<HTMLDivElement>(null);
+  const stage = useRef<HTMLDivElement>(null);
   const strip = useRef<HTMLDivElement>(null);
+  const notice = useRef<HTMLDivElement>(null);
   const card = useRef<HTMLDivElement>(null);
   const cut = useRef<{ goal: string; now: Rect; done: Promise<unknown>; timer: number }>(undefined);
   // Parts of them can change by themselves.
   const [, measure] = useReducer((n: number) => n + 1, 0);
   useEffect(() => {
     const watch = new ResizeObserver(measure);
-    watch.observe(strip.current!);
-    watch.observe(card.current!);
+    for (const part of [strip, notice, card]) watch.observe(part.current!);
     return () => watch.disconnect();
   }, []);
   useLayoutEffect(() => {
     if (!place) return;
-    const { offsetWidth: w, offsetHeight: h } = (open ? card : strip).current!;
-    const gap = open ? 8 : 0;
-    // Next to a side of the screen it moves over instead of hanging out.
-    const shift = Math.min(Math.max(0, w / 2 + gap - place.left), place.right - gap - w / 2);
-    const goal: Rect = [WIDTH / 2 + shift - w / 2, place.up ? HEIGHT - h : 0, w, h];
+    const parts = { strip: strip.current!, notice: notice.current!, card: card.current! };
+    /** Between two pixels of the screen, edges and words would be blurred. */
+    const whole = (n: number, round = Math.round) => round(n * devicePixelRatio) / devicePixelRatio;
+    const px = (...lengths: number[]) => lengths.map((n) => n + 'px').join(' ');
+    const fit = (name: Look, wider = 0, higher = 0): Rect => {
+      const { offsetWidth, offsetHeight } = parts[name];
+      // Both halves are whole, so that the middle is the same for all of them.
+      const [w, h] = [2 * whole(offsetWidth / 2, Math.ceil) + wider, whole(offsetHeight, Math.ceil) + higher];
+      const gap = name === 'strip' ? 0 : 8;
+      // Next to a side of the screen it moves over instead of hanging out.
+      const x = Math.min(Math.max(WIDTH / 2 - w / 2, WIDTH / 2 - place.left + gap), WIDTH / 2 + place.right - gap - w);
+      return [whole(x), place.up ? HEIGHT - h : 0, w, h];
+    };
+    // Each of them has a place of its own and keeps it. Only the edges around them move.
+    for (const name of ['strip', 'notice', 'card'] as const) parts[name].style.left = px(fit(name)[0]);
+    // The line swells a little under the pointer, long before the card opens.
+    const goal = near && look === 'strip' ? fit(look, 2 * whole(5), 2 * whole(2)) : fit(look);
+    const [x, y, w, h] = goal;
     const old = cut.current;
     // Clicks only reach this part of the window, and nothing is drawn outside
     // it. So it grows before the island does, and shrinks after it.
     if (old?.goal !== goal + '@' + devicePixelRatio) {
       const [a, b] = [old?.now ?? goal, goal];
-      const [x, y] = [Math.min(a[0], b[0]), Math.min(a[1], b[1])];
-      const now: Rect = [x, y, Math.max(a[0] + a[2], b[0] + b[2]) - x, Math.max(a[1] + a[3], b[1] + b[3]) - y];
+      // The one that bounces goes a little too far at first.
+      const more = look === 'notice' ? 24 : 0;
+      const [left, top] = [Math.min(a[0], b[0] - more), Math.min(a[1], b[1] - more)];
+      const now: Rect = [left, top,
+        Math.max(a[0] + a[2], b[0] + b[2] + more) - left, Math.max(a[1] + a[3], b[1] + b[3] + more) - top];
       const set = (rect: Rect) => invoke('island_shape', { rect }).catch(() => {});
       const next = { goal: goal + '@' + devicePixelRatio, now, done: set(now), timer: 0 };
       next.timer = window.setTimeout(() => {
         next.now = goal;
         void set(goal);
-      }, 340);
+      }, TIME[look] + 40);
       clearTimeout(old?.timer);
       cut.current = next;
     }
     void cut.current!.done.then(() => {
       const { classList, style } = shell.current!;
-      classList.toggle('open', open);
+      classList.toggle('open', look === 'card');
+      classList.toggle('notice', look === 'notice');
+      classList.toggle('near', near);
       classList.toggle('up', place.up);
-      classList.toggle('float', !place.docked);
-      style.width = w + 'px';
-      style.height = h + 'px';
-      style.transform = `translateX(calc(-50% + ${shift}px))`;
+      style.setProperty('--swell', px(whole(2)));
+      // The edge of the screen is its upper edge while it is held there.
+      const free = place.docked ? 0 : 1;
+      const round = look === 'notice' ? 26 : 20;
+      const corners = (by = 0) => px(...[free * round, free * round, round, round].map((r) => Math.max(0, r - by)));
+      const outline = (by = 0) =>
+        `inset(${px(y + free * by, WIDTH - x - w + by, HEIGHT - y - h + by, x + by)} round ${corners(by)})`;
+      Object.assign(style, { left: px(x), top: px(y), width: px(w), height: px(h), borderRadius: corners(), visibility: 'visible' });
+      rim.current!.style.clipPath = outline();
+      for (const part of [fill, stage]) part.current!.style.clipPath = outline(whole(1, Math.floor));
     });
   });
-  return { shell, strip, card };
+  return { shell, rim, fill, stage, strip, notice, card };
 }
 
-function Line({ view, error, warning, about, more }: {
-  view?: LiveView | null; error: string; warning?: Alert['quota']; about?: Task; more: number;
+function Line({ view, error, warning, task }: {
+  view?: LiveView | null; error: string; warning?: Alert['quota']; task?: Task;
 }) {
   const both = !!view && several(view);
   /** Where it is, and in which tool if there are two. */
@@ -133,29 +177,7 @@ function Line({ view, error, warning, about, more }: {
       </>
     );
   }
-  if (about?.state === 'finished') {
-    return (
-      <>
-        <Icon id="checkmark" />
-        {name(about)}
-        <span className="dim">本轮</span>
-        <b>{short(about.models[0].turn?.total)}</b>
-        <span className="dim">用时</span>
-        <span>{elapsed(Date.parse(about.since) - Date.parse(about.started ?? about.since))}</span>
-      </>
-    );
-  }
-  if (about) {
-    return (
-      <>
-        <i className="dot" data-state={about.state} />
-        {name(about)}
-        <span className="doing" data-state={about.state}>{brief(about, view?.now ?? about.since)}</span>
-        {more > 0 && <span className="badge">+{more}</span>}
-      </>
-    );
-  }
-  if (error || !view) {
+  if (!task && (error || !view)) {
     return (
       <>
         <i className="dot" />
@@ -163,27 +185,89 @@ function Line({ view, error, warning, about, more }: {
       </>
     );
   }
-  const busy = view.tasks.filter((t) => t.state === 'running');
-  if (!busy.length) {
+  if (!task) {
     return (
       <>
+        <img src="/agentdesk.png" width="16" height="16" alt="" draggable={false} />
         <span className="dim">今日</span>
-        <b>{short(view.today.total)}</b>
+        <b>{short(view!.today.total)}</b>
       </>
     );
   }
-  const [task] = busy;
   const [first] = task.models;
+  if (task.state === 'finished') {
+    return (
+      <>
+        <Icon id="checkmark" />
+        {name(task)}
+        <span className="dim">本轮</span>
+        <b>{short(first.turn?.total)}</b>
+        <span className="dim">用时</span>
+        <span>{took(task)}</span>
+      </>
+    );
+  }
+  if (task.state !== 'running') {
+    return (
+      <>
+        <i className="dot" data-state={task.state} />
+        {name(task)}
+        <span className="doing" data-state={task.state}>{brief(task, view!.now)}</span>
+      </>
+    );
+  }
   const at = progress(task);
   return (
     <>
-      <i className="dot" data-state="running" />
+      {/* It beats once with every answer. */}
+      <i key={first.turn?.total} className="dot beat" data-state="running" />
       {name(task)}
       {at && <span>{at.count}</span>}
       <b>{short(first.turn?.total)}</b>
       <span className="dim">{since(first.since)}</span>
-      {busy.length > 1 && <span className="badge">+{busy.length - 1}</span>}
-      {at && <span className="edge" style={{ width: 100 * at.share + '%' }} />}
+    </>
+  );
+}
+
+/** Another session at the end of the line: how far it is, around its letter, or what has become of it. */
+function Other({ task }: { task: Task }) {
+  const at = progress(task);
+  return (
+    <span className="other" data-key={keyOf(task)} data-state={task.state}>
+      {task.state === 'finished' ? <Icon id="checkmark-circle-fill" /> : task.state !== 'running' ? '!' : (
+        <>
+          <svg viewBox="0 0 20 20" aria-hidden="true">
+            <circle cx="10" cy="10" r="8.5" />
+            {at && <circle cx="10" cy="10" r="8.5" pathLength="100" strokeDasharray={100 * at.share + ' 100'} />}
+          </svg>
+          {[...leaf(task.project)][0].toUpperCase()}
+        </>
+      )}
+    </span>
+  );
+}
+
+/** What it says by itself, and the way there. */
+function Notice({ task, view, go }: { task: Task; view: LiveView; go: () => void }) {
+  const at = progress(task);
+  const done = task.state === 'finished';
+  const busy = view.tasks.filter((t) => t.state === 'running').length;
+  const more = done ? [short(task.models[0].turn?.total), '用时 ' + took(task)]
+    : [at?.words, halt(task, view.now), busy > 0 && `另有 ${busy} 个在跑`];
+  return (
+    <>
+      <span className="sign" key={mark(task)}>
+        {done ? <Icon id="checkmark-circle-fill" /> : <i className="dot beat" data-state={task.state} />}
+      </span>
+      <div>
+        <div className="space">
+          <b>{leaf(task.project)}</b>
+          {done ? <span>{at?.over ? '做完了' : '这一轮结束了'}</span>
+            : <span className="doing" data-state={task.state}>{brief(task, view.now)}</span>}
+        </div>
+        <div className="dim">{[several(view) && shortNames[task.tool], task.name, ...more].filter(Boolean).join(' · ')}</div>
+      </div>
+      <button onClick={go}>{waits(task) && task.state !== 'failed' ? '去处理' : '去看看'}</button>
     </>
   );
 }
@@ -204,9 +288,10 @@ const named = (steps: Step[]) => steps.map((step) => step.text).filter(Boolean).
 /** What another app has to know to go on with a session. */
 function Handover({ task, closed, back }: { task: Task; closed: Tool[]; back: () => void }) {
   const { parcel, note, to, ready, warning, hint, fill, copy } = useHandover(task, closed);
-  const { goal, steps, said, files } = parcel ?? { goal: null, steps: [], said: null, files: [] };
+  const { goal, added, steps, said, files } = parcel ?? { goal: null, added: null, steps: [], said: null, files: [] };
   const rows = [
     ['目标', goal],
+    ['补充', added],
     ['已做', named(steps.filter((step) => step.stage === 'done'))],
     ['还剩', named(steps.filter((step) => step.stage !== 'done'))],
     // Without a list its last words tell the most.
@@ -271,7 +356,10 @@ function Card({ view, look, hand }: { view?: LiveView | null; look: () => void; 
   const both = !!view && several(view);
   return (
     <>
-      <div className="summary">{view ? doing(tasks) : '还没有读到日志'}</div>
+      <div className="summary">
+        <img src="/agentdesk.png" width="20" height="20" alt="" draggable={false} />
+        {view ? doing(tasks) : '还没有读到日志'}
+      </div>
       {!!tasks.length && <div className="row head"><span /><span>本轮</span><span>缓存</span><span>上下文</span></div>}
       {/* What helpers use is in the main window. */}
       {tasks.slice(0, ROOM).map((task) => {
@@ -348,15 +436,28 @@ function Island() {
   const [notify, setNotify] = useState<NotifySettings>();
   const quiet = !!notify && notify.quiet !== 'off';
   const [seen, setSeen] = useState<string[]>(() => (localStorage.islandSeen ?? '').split('\n'));
-  // Who needs the user keeps the line. What has only happened gets it for a moment.
-  const waiting = view?.tasks.filter((t) => waits(t) && !seen.includes(mark(t))) ?? [];
-  const ended = (t?: Task) => (t?.state === 'finished' || t?.state === 'stalled') && t;
-  const notice = useNews(view, ({ task }) => ended(task), prefs?.noticeSeconds ?? 5);
-  const recent = useNews(view, ({ quota }) => quota, 8);
-  const current = recent && view && quotaOf(view, recent.tool);
+  /** What came to an end, or to a halt, since the page is there. */
+  const [ended, setEnded] = useState<string[]>([]);
+  // Who needs the user has the line, then who is at work, then who is done, until somebody has seen it.
+  const fresh = (task: Task) => !seen.includes(mark(task));
+  const wanted = (which: (task: Task) => boolean) => view?.tasks.filter(which) ?? [];
+  const listed = [
+    ...wanted((t) => waits(t) && fresh(t)),
+    ...wanted((t) => t.state === 'running'),
+    ...wanted((t) => ended.includes(mark(t)) && fresh(t)),
+  ];
+  const lead = listed.at(0);
+  const [low, warn] = useMoment<NonNullable<Alert['quota']>>();
+  const current = low && view && quotaOf(view, low.tool);
   const warning = current && !historical(current) &&
-    current.windows.some((w) => w.minutes === recent?.minutes && w.left === recent.left) ? recent : undefined;
-  const about = warning ? undefined : waiting[0] ?? (notice || undefined);
+    current.windows.some((w) => w.minutes === low.minutes && w.left === low.left) ? low : undefined;
+  /** The session that the line is about. */
+  const about = !warning && lead && (!error || waits(lead)) ? lead : undefined;
+  const subject = warning ? 'quota' : about ? keyOf(about) + about.state : error || !view ? 'error' : 'idle';
+  const others = about ? listed.slice(1) : [];
+  const at = about?.state === 'running' ? progress(about) : undefined;
+  /** The pointer is on it, whether the card opens or not. */
+  const [near, setNear] = useState(false);
   const [over, setOver] = useState(false);
   const [pinned, setPinned] = useState(() => localStorage.islandPinned === 'on');
   // Whoever has been away gets the summary once, without asking for it.
@@ -370,11 +471,24 @@ function Island() {
   const latest = (old: Task) => [...view?.tasks ?? [], ...past?.tasks ?? []].find((t) => keyOf(t) === keyOf(old)) ?? old;
   const shown = panel === 'away' ? past && panel : panel && latest(panel);
   const open = over || pinned || pop;
-  const idle = !over && !about && !warning && !pop && !view?.tasks.some((t) => t.state === 'running');
+  const idle = !over && !lead && !warning && !pop;
+  /** What it says by itself. It goes on for whoever points at it. */
+  const [kept, keep] = useState<string>();
+  const [news, setNews] = useMoment<string>(kept);
+  const notice = open ? undefined : listed.find((t) => mark(t) === news);
+  /** That is still there while it fades out. */
+  const last = useRef<Task>(undefined);
+  if (notice) last.current = notice;
+  const look: Look = open ? 'card' : notice ? 'notice' : 'strip';
+  /** What it shows, and since when, for whatever was set off before. */
+  const shows = useRef({ look, news, since: 0 });
+  if (shows.current.look !== look || shows.current.news !== news) shows.current = { look, news, since: Date.now() };
   const [away, setAway] = useState(false);
-  const { shell, strip, card } = useShape(open, place);
+  const { shell, rim, fill, stage, strip, notice: bubble, card } = useShape(look, near, place);
   const held = useRef(false);
   const timer = useRef(0);
+  /** Where the pointer was last. */
+  const spot = useRef<[x: number, y: number]>([0, 0]);
   /** Where the card was before a click changed it, which can leave the pointer outside. */
   const before = useRef<DOMRect>(undefined);
   /** What the line was about when the card took its place. */
@@ -395,9 +509,21 @@ function Island() {
     window.addEventListener('notify-changed', read);
     return () => window.removeEventListener('notify-changed', read);
   }, []);
+  useAlerts(view, (alerts) => {
+    const quota = alerts.flatMap((alert) => alert.quota ?? []).at(-1);
+    if (quota) warn(quota, 8);
+    const news = alerts.flatMap((alert) => alert.task ?? []);
+    setEnded((old) => [...old, ...news.filter((t) => !waits(t)).map(mark)].slice(-50));
+    // What is over does not take the place of what waits for the user.
+    const next = news.filter(waits).at(-1) ?? (notice && waits(notice) ? undefined : news.at(-1));
+    if (next && !open && !quiet && prefs?.noticeSeconds) setNews(mark(next), prefs.noticeSeconds);
+  });
   useEffect(() => {
-    // There is nothing to do about a failure but to know of it.
-    if (over || pinned) see((t) => t.state === 'failed');
+    if (open) setNews();
+  }, [open]);
+  useEffect(() => {
+    // There is nothing to do about what is over but to know of it.
+    if (over || pinned) see((t) => t.state === 'failed' || !waits(t) && t.state !== 'running');
   }, [over, pinned, view]);
   useEffect(() => {
     if (pop) setPanel('away');
@@ -448,6 +574,7 @@ function Island() {
   }
   /** To the window of a session, or else to what is known about it. */
   function go(key: string) {
+    clearTimeout(timer.current);
     see((t) => keyOf(t) === key);
     tell();
     setOver(false);
@@ -457,12 +584,36 @@ function Island() {
   function aim(to: boolean, wait: number) {
     clearTimeout(timer.current);
     timer.current = window.setTimeout(() => {
-      if (to && !open) aimed.current = { at: Date.now(), key: strip.current!.dataset.key };
+      const { look } = shows.current;
+      // What it says by itself stays under the pointer. After that the next movement counts.
+      if (to && look === 'notice') {
+        timer.current = 0;
+        return;
+      }
+      if (to && look === 'strip') aimed.current = { at: Date.now(), key: keyAt(document.elementFromPoint(...spot.current)) };
       if (!to) tell();
       setOver(to);
     }, wait);
   }
+  /** A click right after it has come up was meant for what was there before. */
+  const hasty = () => shows.current.look === 'notice' && Date.now() - shows.current.since < 500;
+  function enter({ clientX, clientY }: PointerEvent) {
+    before.current = undefined;
+    spot.current = [clientX, clientY];
+    setNear(true);
+    aim(true, open ? 100 : REST);
+  }
+  function move({ clientX, clientY }: PointerEvent) {
+    const [x, y] = spot.current;
+    // It can also come up under a pointer that somebody has left there.
+    if (x === clientX && y === clientY) return;
+    spot.current = [clientX, clientY];
+    if (notice) keep(news);
+    else if (!timer.current) aim(true, REST);
+  }
   function leave({ clientX: x, clientY: y }: PointerEvent) {
+    setNear(false);
+    keep(undefined);
     const { left = 0, right = 0, top = 0, bottom = 0 } = before.current ?? {};
     // Whoever has not moved away still needs a moment to get back to it.
     const shrunk = x >= left && x < right && y >= top && y < bottom;
@@ -470,11 +621,11 @@ function Island() {
   }
   async function press(e: PointerEvent) {
     const target = e.target as Element;
-    if (e.button || target.closest('button')) return;
+    if (e.button || target.closest('button') || hasty()) return;
     // The card opens under a pointer that was about to click on the line.
     const { top, bottom } = strip.current!.getBoundingClientRect();
     const early = Date.now() - aimed.current.at < 1000 && e.clientY >= top && e.clientY < bottom;
-    const key = early ? aimed.current.key : target.closest<HTMLElement>('[data-key]')?.dataset.key;
+    const key = early ? aimed.current.key : keyAt(target);
     held.current = true;
     clearTimeout(timer.current);
     const docked = new Channel<boolean>((docked) => setPlace((p) => p && { ...p, docked }));
@@ -491,47 +642,72 @@ function Island() {
     }
     setPlace(await invoke<Place>('island_place', { idle }));
     // Nobody listened for the pointer leaving while the button was down.
-    setOver(shell.current!.matches(':hover'));
+    const on = shell.current!.matches(':hover');
+    setNear(on);
+    if (!on || shows.current.look === 'card') setOver(on);
+    else if (moved) aim(true, REST);
   }
   function pin() {
     localStorage.islandPinned = pinned ? 'off' : 'on';
     setPinned(!pinned);
   }
+  const solid = (prefs?.opacity ?? 100) / 100;
   return (
     <div
       id="island"
       data-size={prefs?.size}
-      style={{ backgroundColor: 'rgb(0 0 0 / ' + (prefs?.opacity ?? 100) + '%)' }}
       ref={shell}
       data-away={away || undefined}
-      onPointerEnter={() => { before.current = undefined; aim(true, 200); }}
+      onPointerEnter={enter}
+      onPointerMove={move}
       onPointerLeave={leave}
       onPointerDown={press}
       onContextMenu={(e) => e.preventDefault()}
     >
-      <div id="strip" ref={strip} data-key={about && keyOf(about)}>
-        <Line view={view} error={error} warning={warning} about={about} more={waiting.length - 1} />
+      <div id="rim" ref={rim} style={{ opacity: solid, '--light': 16 / solid + '%' } as CSSProperties}>
+        <div id="fill" ref={fill} />
       </div>
-      <div id="card" ref={card} style={{ maxHeight: Math.min(HEIGHT, place?.room ?? HEIGHT) - 8 }}>
-        {!shown && <div id="tools">
-          {notify?.enabled && (
-            <button aria-label="免打扰" aria-pressed={quiet}
-              title={!quiet ? '免打扰 1 小时，期间不弹通知'
-                : '关闭免打扰' + (notify.until ? `，${moment(notify.until, new Date().toISOString())} 自动关闭` : '')}
-              onClick={() => invoke('notify_settings', { edit: { quiet: quiet ? 'off' : 'hour' } }).catch(() => {})}>
-              <Icon id="moon" />
-            </button>
+      <div id="stage" ref={stage}>
+        <div id="strip" ref={strip} data-idle={subject === 'idle' || undefined}
+          data-key={about && about.state !== 'running' ? keyOf(about) : undefined}>
+          {/* It comes in anew when it is about something else. */}
+          <div className="words" key={subject}>
+            <Line view={view} error={error} warning={warning} task={about} />
+          </div>
+          {others.length > 0 && (
+            <div className="others">
+              {others.slice(0, OTHERS).map((t) => <Other key={keyOf(t) + t.state} task={t} />)}
+              {others.length > OTHERS && <span className="badge">+{others.length - OTHERS}</span>}
+            </div>
           )}
-          <button aria-label="固定展开" aria-pressed={pinned} title={pinned ? '取消固定' : '固定展开'} onClick={pin}>
-            <Icon id="pin" />
-          </button>
-          <button aria-label="隐藏灵动岛" title="隐藏灵动岛，可从托盘菜单恢复" onClick={() => invoke('island_hide')}>
-            <Icon id="xmark" />
-          </button>
-        </div>}
-        {shown === 'away' ? <Summary view={view!} away={past!} back={() => show()} hand={show} />
-          : shown ? <Handover key={keyOf(shown)} task={shown} closed={view?.closed ?? []} back={() => show()} />
-          : <Card view={view} look={() => show('away')} hand={show} />}
+          {at && <span className="edge" style={{ width: 100 * at.share + '%' }} />}
+        </div>
+        <div id="notice" ref={bubble} data-key={notice && keyOf(notice)}>
+          {last.current && view && (
+            <Notice task={last.current} view={view} go={() => { if (!hasty()) go(keyOf(last.current!)); }} />
+          )}
+        </div>
+        <div id="card" ref={card} style={{ maxHeight: Math.min(HEIGHT, place?.room ?? HEIGHT) - 8 }}>
+          {!shown && <div id="tools">
+            {notify?.enabled && (
+              <button aria-label="免打扰" aria-pressed={quiet}
+                title={!quiet ? '免打扰 1 小时，期间不弹通知，灵动岛也不放大'
+                  : '关闭免打扰' + (notify.until ? `，${moment(notify.until, new Date().toISOString())} 自动关闭` : '')}
+                onClick={() => invoke('notify_settings', { edit: { quiet: quiet ? 'off' : 'hour' } }).catch(() => {})}>
+                <Icon id="moon" />
+              </button>
+            )}
+            <button aria-label="固定展开" aria-pressed={pinned} title={pinned ? '取消固定' : '固定展开'} onClick={pin}>
+              <Icon id="pin" />
+            </button>
+            <button aria-label="隐藏灵动岛" title="隐藏灵动岛，可从托盘菜单恢复" onClick={() => invoke('island_hide')}>
+              <Icon id="xmark" />
+            </button>
+          </div>}
+          {shown === 'away' ? <Summary view={view!} away={past!} back={() => show()} hand={show} />
+            : shown ? <Handover key={keyOf(shown)} task={shown} closed={view?.closed ?? []} back={() => show()} />
+            : <Card view={view} look={() => show('away')} hand={show} />}
+        </div>
       </div>
     </div>
   );

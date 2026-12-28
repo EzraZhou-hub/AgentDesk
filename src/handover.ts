@@ -8,6 +8,8 @@ type Parcel = {
   from: Tool;
   to: Tool;
   goal: string | null;
+  /** What was added to it last. */
+  added: string | null;
   steps: Step[];
   said: string | null;
   files: string[];
@@ -32,6 +34,9 @@ export function pass(task: Task, closed: Tool[]) {
 /** It does not go on by itself, and maybe not for a while. */
 export const stuck = ({ state }: Task) => state === 'failed' || state === 'stalled';
 
+/** Whatever was silent for this long does not go on by itself any more, as in live.rs. */
+const ABANDONED = 2 * 3600_000;
+
 /** Has the log of a session read, and forgets what was in it together with the page. */
 export function useHandover(task: Task, closed: Tool[]) {
   const key = keyOf(task);
@@ -44,7 +49,7 @@ export function useHandover(task: Task, closed: Tool[]) {
   const there = !closed.includes(other(task));
   const wanted = useRef('');
   const going = ['running', 'approval', 'asking'].includes(task.state) && '它还在进行。先让它停下再交接'
-    || task.state === 'stalled' && '它也可能还在进行。先确认它停了再交接';
+    || task.state === 'stalled' && Date.now() - Date.parse(task.since) < ABANDONED && '它也可能还在进行。先确认它停了再交接';
   useEffect(() => {
     wanted.current = key;
     invoke<Parcel>('handover', { key })

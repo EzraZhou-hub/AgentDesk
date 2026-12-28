@@ -38,6 +38,8 @@ pub struct Parcel {
     from: Tool,
     to: Tool,
     goal: Option<String>,
+    /// What was added to it last.
+    added: Option<String>,
     steps: Vec<Step>,
     said: Option<String>,
     files: Vec<String>,
@@ -113,6 +115,7 @@ fn pack(task: &Task) -> Result<Parcel, String> {
         from: task.tool,
         to,
         goal: found.goal(),
+        added: found.added(),
         said: found.said(),
         folder: folder.map(str::to_owned),
         steps: found.steps,
@@ -280,29 +283,34 @@ mod tests {
             failure,
             ..notify::tests::task(state)
         };
-        let write = |prompts: usize| {
-            let row = |i: usize| {
-                let text = format!("第 {i} 句 {}", "很长的话".repeat(300));
-                let message = json!({"role": "user", "content": text});
-                let row = json!({"type": "user", "timestamp": now.to_rfc3339(),
-                    "cwd": dir.path(), "message": message});
-                format!("{row}\n")
-            };
-            fs::write(&log, (1..=prompts).map(row).collect::<String>()).unwrap();
+        let row = |kind: &str, text: String| {
+            let message = json!({"role": kind, "content": [{"type": "text", "text": text}],
+                "model": "claude-opus-5-6", "stop_reason": "end_turn"});
+            let row = json!({"type": kind, "timestamp": now.to_rfc3339(),
+                "cwd": dir.path(), "message": message});
+            format!("{row}\n")
         };
-        write(1);
+        let long = "很长的话".repeat(200);
+        let first = row("user", format!("第 1 句 {long}"));
+        fs::write(&log, first + &row("user", "再补一句".into())).unwrap();
         let parcel = pack(&task(State::Failed, Some(Failure::Network))).unwrap();
         assert_eq!((parcel.from, parcel.to), (Tool::Claude, Tool::Codex));
         assert_eq!(parcel.folder.as_deref(), dir.path().to_str());
         assert!(parcel.text.contains("停下的原因：连接失败"));
         assert!(parcel.goal.unwrap().starts_with("第 1 句"));
+        assert_eq!(parcel.added.as_deref(), Some("再补一句"));
         assert_eq!(parcel.brief, None);
-        write(20);
+        let rows = (1..=20).flat_map(|i| {
+            let words = |what: &str| format!("第 {i} {what} {long}");
+            [row("user", words("句")), row("assistant", words("答"))]
+        });
+        fs::write(&log, rows.collect::<String>()).unwrap();
         let parcel = pack(&task(State::Finished, None)).unwrap();
         let brief = parcel.brief.unwrap();
         assert!(brief.len() < parcel.text.len());
         assert!(fits(Tool::Codex, parcel.folder.as_deref(), &brief));
-        assert!(brief.contains("20. 第 20 句") && brief.ends_with("接下来要做的是："));
+        assert!(brief.contains("\n\n第 20 句 ") && brief.contains("\n\n第 20 答 "));
+        assert!(brief.ends_with("接下来要做的是："));
         fs::remove_file(&log).unwrap();
         assert!(pack(&task(State::Failed, None)).is_err());
     }

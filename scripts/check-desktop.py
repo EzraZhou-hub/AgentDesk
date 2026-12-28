@@ -32,6 +32,9 @@ quota = "--quota" in sys.argv
 several = "--sessions" in sys.argv
 both = "--claude" in sys.argv
 progress = "--tasks" in sys.argv
+older = "--older" in sys.argv
+# Two halves of one check, for running them side by side.
+reminders = "--island" in sys.argv or "--notices" in sys.argv
 # Never point automated UI tests at the developer's own logs.
 home = profile / "mock codex"
 settings["CODEX_HOME"] = str(home)
@@ -46,8 +49,9 @@ projects = claude_home / "projects"
 def write_session():
     sessions.mkdir(parents=True, exist_ok=True)
     fixture = (root / "fixtures/minimal/a.jsonl").read_text(encoding="utf8")
+    # Keep the baseline in today's totals but out of the live window on morning runs.
     (sessions / "synthetic.jsonl").write_text(
-        fixture.replace("2026-12-15", date.today().isoformat()), encoding="utf8"
+        fixture.replace("2026-12-15T10:", f"{date.today()}T00:"), encoding="utf8"
     )
 
 class Codex:
@@ -201,12 +205,61 @@ def write_week():
             row["timestamp"] = (date.today() - delta).isoformat() + stamp[10:]
         (sessions / file.name).write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf8")
 
-if auto or quota or several or both or progress:
+DAY = 24 * 60
+def made(path, minutes_ago):
+    """Give a file the age it would have. That is how the app knows when a session of Claude Code began."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    at = ctypes.c_longlong(int((time.time() - minutes_ago * 60 + 11644473600) * 10**7))
+    # FILE_WRITE_ATTRIBUTES, shared with everybody, OPEN_EXISTING
+    file = ctypes.c_void_p(kernel.CreateFileW(str(path), 0x100, 7, None, 3, 0, None))
+    try:
+        if not kernel.SetFileTime(file, ctypes.byref(at), None, None):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.CloseHandle(file)
+
+def write_older():
+    """What was left behind on other days. Nothing of it is open any more."""
+    (profile / "work/Comet").mkdir(parents=True)
+    comet = Claude("older-comet", "Comet", minutes_ago=DAY + 90, base=str(profile / "work"))
+    comet.row("custom-title", "", customTitle="Synthetic title")
+    comet.prompt("登录页加上错误提示")
+    comet.plan("看代码", "secret-5967", "跑测试")
+    comet.plan(advance=True)
+    comet.did("Edit", file_path=f"{profile}\\work\\Comet\\src\\Login.tsx")
+    comet.answer(100, text="登录页改了一半。")
+    comet.ago = DAY
+    comet.fail("usage_limit", int(time.time()) - 20 * 3600)
+    atlas = Codex("older-atlas", "gpt-live", "high", minutes_ago=DAY + 2, project="Atlas")
+    atlas.start()
+    atlas.wants("导出改成 CSV")
+    atlas.call(400)
+    atlas.says("导出改好了。")
+    atlas.end()
+    nova = Claude("older-nova", "Nova", minutes_ago=3 * DAY)
+    nova.prompt("改菜单")
+    nova.answer(100)
+    gone = Codex("older-gone", "gpt-live", "high", minutes_ago=7 * DAY + 1, project="Gone")
+    gone.start()
+    gone.call(100)
+    gone.end()
+    for session, begun in ((comet, DAY + 90), (nova, 3 * DAY + 90)):
+        made(session.path, begun)
+        session.quit()
+        (claude_home / f"sessions/{session.process.pid}.json").unlink()
+    def ended(file):
+        stamp = json.loads(Path(file).read_text(encoding="utf8").splitlines()[-1])["timestamp"]
+        return datetime.fromisoformat(stamp).timestamp()
+    return comet, *map(ended, (comet.path, atlas.file.name, nova.path))
+
+if auto or quota or several or both or progress or older or reminders:
     write_session()
 else:
     write_week()
-if both or progress:
+if both or progress or reminders:
     write_claude()
+left_behind = write_older() if older else None
 scale = "--scale-125" in sys.argv
 settings["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
     "--remote-debugging-port=0 --remote-debugging-address=127.0.0.1 "
@@ -302,6 +355,9 @@ try:
                 of.wait_for_timeout(pause)
                 of.screenshot(path=shots/f"{name}.png")
         def hover(island, on):
+            if on:
+                # While it tells something by itself, the card waits.
+                island.locator("#island.notice").wait_for(state="detached", timeout=10000)
             island.mouse.move(400, 10 if on else island.evaluate("innerHeight") - 1)
             island.locator("#island.open").wait_for(state="attached" if on else "detached")
         def looks(check, name, widths=(1280, 770)):
@@ -446,7 +502,7 @@ try:
             dialog.get_by_label("收起时的大小").select_option("compact")
             island.wait_for_selector('#island[data-size=compact]', state="attached")
             dialog.get_by_label("背景不透明度").select_option("80")
-            expect(island.locator("#island")).to_have_css("background-color", "rgba(0, 0, 0, 0.8)")
+            expect(island.locator("#rim")).to_have_css("opacity", "0.8")
             dialog.get_by_label("提示停留时间").select_option("10")
             wait('.preferences fieldset:enabled option[value="10"]:checked')
             dialog.get_by_label("空闲时显示今日用量").evaluate("el=>el.click()")
@@ -481,7 +537,8 @@ try:
             says(r"^Live500 ?02:0\d$")
             quick = Codex("island-quick", "gpt-quick", "low", project="Quick")
             quick.start()
-            says(r"\+1$")
+            # Any other session is a small circle with its letter.
+            says(r"^Live500 ?02:\d\dQ$")
             hover(True)
             opened(True)
             row = card.locator(".row", has_text="gpt-live").all_inner_texts()[0].split("\n")
@@ -499,9 +556,14 @@ try:
             quick.end()
             says(r"02:\d\d$")
             main.end()
-            says(r"^Live本轮500用时02:\d\d$")
-            # The word on its end stays for five seconds, as long as a wait lasts here.
-            says("^今日2.40k$", 10000)
+            # The island tells it for five seconds. The line keeps it until somebody has looked.
+            for shows in ("attached", "detached"):
+                island.locator("#island.notice").wait_for(state=shows, timeout=10000)
+                says(r"^Live本轮500用时02:\d\d$")
+            for on in (True, False):
+                hover(on)
+                opened(on)
+            says("^今日2.40k$")
             for log in (main, quick):
                 log.file.close()
             sessions.rename(home / "away")
@@ -536,7 +598,7 @@ try:
             def says(text):
                 strip.filter(has_text=re.compile(text)).wait_for(state="attached", timeout=10000)
             shows = lambda *rows, **more: remains("codex", *rows, **more)
-            tokens = r"^Live\d+ ?\d\d:\d\d(\+1)?$"
+            tokens = r"^Live\d+ ?\d\d:\d\dL?$"
             def calm(text):
                 """The card of the island has it. Its line is about tokens."""
                 card.filter(has_text=re.compile(f"^额度剩余{text}$")).wait_for(state="attached")
@@ -669,8 +731,17 @@ try:
             shows(other, "正在调用 00:")
             assert main.model in rows.first.inner_text(), "what needs the user comes first"
             expect(doing).to_have_text("1 个等你处理 · 1 个正在调用")
+            filters = page.get_by_role("group", name="会话状态")
+            for title, session in (("等你处理", main), ("正在调用", other)):
+                choice = filters.get_by_role("button", name=title + " 1")
+                choice.press("Enter")
+                expect(choice).to_have_attribute("aria-pressed", "true")
+                expect(rows).to_have_count(1)
+                expect(rows.first).to_contain_text(session.model)
+            filters.get_by_role("button", name="全部 2").press("Enter")
+            expect(rows).to_have_count(2)
             hears(("live-main", ["Live · 等你回答", f"Codex · {main.opened} 开始的会话"]))
-            says(r"^Live等你回答 00:\d\d$")
+            says(r"^Live等你回答 00:\d\dL$")
             picture("island-asking", island)
             # One click leads there, and then the line has other things to say.
             island.mouse.click(400, 10)
@@ -688,7 +759,7 @@ try:
             shows(other, "刚刚失败 · 额度已用完")
             hears(("live-main", ["Live · 可能在等你批准", f"Codex · {main.opened} 开始的会话", "有一步操作迟迟没有结果"]),
                   ("live-other", ["Live · 本轮失败", f"Codex · {other.opened} 开始的会话", "额度已用完"]))
-            says(r"^Live可能在等你批准 00:\d\d\+1$")
+            says(r"^Live可能在等你批准 00:\d\d!$")
             hover(island, True)
             assert "2 个等你处理" in card.inner_text()
             first, second = tasks.all_inner_texts()
@@ -770,7 +841,7 @@ try:
             press(card.locator(".summary"))
             goes(open="codex://threads/live-main")
             hover(island, False)
-            says(r"^Terminal000:\d\d\+2$")
+            says(r"^Terminal000:\d\dEF$")
             (data / "closed").touch()
             press(tasks.filter(has_text=main.model))
             goes(open="main")
@@ -852,6 +923,8 @@ try:
                 return color, "claude" if red > blue else "codex"
             def even(width):
                 """The two cards line up, and nothing sticks out, not even the bubbles."""
+                assert page.locator(".activity .spark").evaluate_all(
+                    "plots=>plots.every(p=>p.clientWidth===p.parentElement.clientWidth)"), width
                 for part in (".app", ".app .amounts", ".app .quota"):
                     boxes = [el.bounding_box() for el in page.locator(part).all()]
                     for side in ("y", "height"):
@@ -934,7 +1007,7 @@ try:
             remains("codex", *left)
             calm("claude", "5 小时 100%7 天 60%")
             calm("codex", "5 小时 75%7 天 54%")
-            says(r"^Live(Claude210|Codex140)\d\d:\d\d\+1$")
+            says(r"^Live(Claude210|Codex140)\d\d:\d\dL$")
             for session, tool, tokens in ((claude, "claude", 210), (codex, "codex", 140)):
                 assert f"近 5 分钟\n{tokens}\n" in app(tool).inner_text(), app(tool).inner_text()
                 expect(app(tool).locator(".state")).to_have_text("1 个正在调用")
@@ -978,7 +1051,7 @@ try:
             shows(claude, "等你批准 00:0")
             assert "可能" not in row(claude).inner_text()
             hears((claude.name, ["Live · 等你批准", f"Claude Code · {claude.since} 开始的会话"]))
-            says(r"^LiveClaude等你批准 00:\d\d$")
+            says(r"^LiveClaude等你批准 00:\d\dL$")
             picture("claude-strip", island)
             hover(island, True)
             assert f"Claude · {claude.since} 开始" in card.inner_text(), card.inner_text()
@@ -1073,6 +1146,8 @@ try:
             # Nobody at work: the line has what was used today, even with nothing left.
             codex.end()
             shows(codex, "刚刚结束")
+            hover(island, True)
+            hover(island, False)
             says("^今日2.42k$")
             calm("claude", "5 小时 0%7 天 55%")
             picture("claude-idle", island)
@@ -1397,6 +1472,7 @@ try:
             # It is smaller than the list. The card waits for a pointer that this leaves outside, but not for long.
             island.wait_for_timeout(1500)
             assert island.locator("#island").bounding_box()["height"] < low
+            assert not island.locator("#island.near").count(), "it did not notice that the pointer is outside now"
             opened(True)
             opened(False, 6000)
             hover(island, True)
@@ -1453,8 +1529,8 @@ try:
             panel = card.locator(".over")
             panel.locator("dd").first.wait_for()
             said = [part.split("\n") for part in panel.locator("dl > div").all_inner_texts()]
-            assert said == [["目标", "登录页加上错误提示，要能重试"], ["已做", "看代码"], ["还剩", "改登录页、跑测试、更新文档"],
-                            ["改过", "Login.tsx"]], said
+            assert said == [["目标", "先看看登录页"], ["补充", "登录页加上错误提示，要能重试"], ["已做", "看代码"],
+                            ["还剩", "改登录页、跑测试、更新文档"], ["改过", "Login.tsx"]], said
             assert panel.locator(".title").inner_text().split() == ["把", "Comet", "交给", "Codex", "来自", "Claude"]
             stops_once_closed(island, panel, "Codex", "tasks-shut")
             # What it costs is said before, and what came of it takes that place.
@@ -1469,9 +1545,9 @@ try:
             assert link.startswith("codex://threads/new?path="), link
             sent = {name: value for name, (value,) in parse_qs(urlsplit(link).query, strict_parsing=True).items()}
             assert sent["path"] == str(work / "Comet"), sent["path"]
-            for part in ("接着做 Claude Code 没做完的任务。", "1. 先看看登录页", "2. 登录页加上错误提示，\n   要能重试",
+            for part in ("接着做 Claude Code 没做完的任务。", "\n\n先看看登录页\n\n我又补充：登录页加上错误提示，\n要能重试\n",
                          "- [x] 第 1 步 看代码", "- [ ] 第 2 步 改登录页（做到这一步）", "- [ ] 第 4 步 更新文档",
-                         "登录页改了一半。", "- `src\\Login.tsx`", f"停下的原因：额度已用完，{when(resets)} 重置",
+                         "Claude 停下前最后说：登录页改了一半。", "- `src\\Login.tsx`", f"停下的原因：额度已用完，{when(resets)} 重置",
                          f"项目目录：`{work}\\Comet`", "分支：`login`"):
                 assert part in sent["prompt"], (part, sent["prompt"])
             assert "secret-5967" not in link and "API Error" not in link, sent["prompt"]
@@ -1497,7 +1573,7 @@ try:
             assert not dialog.locator(".banner").count()
             whole = text.input_value()
             assert whole.startswith("在 Codex 做过的基础上继续。") and whole.endswith("接下来要做的是："), whole
-            for part in ("导出改成 CSV", "导出改好了。", "- `export.ts`"):
+            for part in ("\n\n导出改成 CSV\n", "Codex 的回答：\n\n导出改好了。\n", "- `export.ts`"):
                 assert part in whole, (part, whole)
             stops_once_closed(page, dialog, "Claude", "tasks-text-shut")
             expect(fills(dialog, "Claude")).to_have_accessible_description(costs(dialog, "Claude").inner_text())
@@ -1545,6 +1621,497 @@ try:
             assert not errors, errors
             print("tasks-ok")
 
+        def check_older():
+            """A session that ran out of quota yesterday is found today, and the other app takes over from there."""
+            panel, dialog = page.locator(".sessionPanel"), page.locator("dialog[open]")
+            fold = panel.get_by_role("button", name="更早的会话")
+            listed = panel.locator(".older")
+            row = lambda name: listed.locator("[data-state]").filter(has=page.locator("b", has_text=name))
+            said = lambda of: " ".join(of.inner_text().split())
+            session, comet_ended, atlas_ended, nova_ended = left_behind
+            def day(t):
+                """The heading of a day."""
+                at = date.fromtimestamp(t)
+                past = (date.today() - at).days
+                name = f"{at.month} 月 {at.day} 日 周{'一二三四五六日'[at.weekday()]}"
+                return ("今天", "昨天")[past] if past < 2 else name
+            clock = lambda t: f"{datetime.fromtimestamp(t):%H:%M}"
+            # Nothing runs, and that is where somebody looks for the one of yesterday. It is only read when asked for.
+            panel.get_by_text("近 30 分钟没有调用").wait_for()
+            expect(fold).to_have_attribute("aria-expanded", "false")
+            assert "没做完的可以交给另一个应用" in said(fold)
+            assert not listed.count() and "Comet" not in page.locator("body").inner_text()
+            picture("older-closed")
+            fold.focus()
+            page.keyboard.press("Enter")
+            row("Comet").wait_for()
+            expect(fold).to_have_attribute("aria-expanded", "true")
+            days = lambda: listed.locator("h3").all_inner_texts()
+            # The last two days that have any. The first log has calls from just after midnight.
+            assert days() == ["今天", day(comet_ended)], days()
+            names = lambda: listed.locator("[data-state] b").all_inner_texts()
+            assert names()[1:] == ["Comet", "Atlas"], names()
+            comet = said(row("Comet"))
+            began = comet_ended - 90 * 60
+            began = clock(began) if day(began) == day(comet_ended) else when(began)
+            assert re.fullmatch(
+                rf"Comet {began} 开始 · 停在第 2/3 步 · .*Comet {clock(comet_ended)} 额度已用完 交给 Codex", comet), comet
+            assert re.search(rf"^Atlas .*{clock(atlas_ended)} 本轮结束 交给 Claude$", said(row("Atlas"))), said(row("Atlas"))
+            assert "Synthetic title" not in said(listed) and "secret-5967" not in page.content()
+            looks(fits(".sessionPanel"), "older")
+            # What is a week old is left out. The logs of Codex are compressed by then.
+            more = listed.get_by_role("button", name="显示更多 · 还有 1 个")
+            more.press("Enter")
+            row("Nova").wait_for()
+            assert days()[2:] == [day(nova_ended)] and not more.count(), days()
+            assert "可能已中断" in said(row("Nova")) and "Gone" not in said(listed)
+            columns = lambda: listed.locator("time").evaluate_all("els=>els.map(el=>Math.round(el.getBoundingClientRect().x))")
+            lined_up = columns()
+            assert len(lined_up) == 4 and len(set(lined_up)) == 1, lined_up
+            picture("older-all")
+
+            # Several of one project look alike until they have their names. The setting for that is one click away.
+            hint = listed.get_by_text("显示会话名称和步骤")
+            hint.wait_for()
+            listed.get_by_role("button", name="打开设置").press("Enter")
+            names_on = page.locator(".preferences").get_by_label("显示会话名称和步骤")
+            names_on.evaluate("el=>el.click()")
+            page.keyboard.press("Escape")
+            row("Comet").filter(has_text="Synthetic title").wait_for()
+            hint.wait_for(state="detached")
+            picture("older-names")
+
+            # Nobody but the user opens the other app.
+            (data / "closed").touch()
+            shut = row("Comet").get_by_role("button", name="先打开 Codex", exact=True)
+            expect(shut).to_be_disabled()
+            expect(shut).to_have_attribute("title", "Codex 还没打开，先手动打开它。")
+            assert columns() == lined_up, (columns(), lined_up)
+            picture("older-first")
+            (data / "closed").unlink()
+
+            # One click from the list to the text that goes over.
+            way = row("Comet").get_by_role("button", name="交给 Codex", exact=True)
+            expect(way).to_be_enabled()
+            way.focus()
+            page.keyboard.press("Enter")
+            text = dialog.get_by_label("要交过去的内容")
+            text.wait_for()
+            assert dialog.locator("h2").inner_text() == "把 Comet 交给 Codex"
+            whole = text.input_value()
+            for part in ("接着做 Claude Code 没做完的任务。", "\n\n登录页加上错误提示\n", "- [x] 第 1 步 看代码",
+                         "Claude 停下前最后说：登录页改了一半。", "- `src\\Login.tsx`", "停下的原因：额度已用完，"):
+                assert part in whole, (part, whole)
+            assert not dialog.locator(".banner").count(), dialog.inner_text()
+            picture("older-text")
+            dialog.get_by_role("button", name="填到 Codex").press("Enter")
+            dialog.get_by_text("已转到 Codex").wait_for()
+            soon(lambda: len(jumps()) > len(went))
+            link = jumps()[-1]["open"]
+            goes(open=link)
+            sent = {name: value for name, (value,) in parse_qs(urlsplit(link).query, strict_parsing=True).items()}
+            assert link.startswith("codex://threads/new?") and sent == {
+                "path": str(profile / "work/Comet"), "prompt": whole}, sent
+            # Back from there are its details. They say when it was, and lead to the session itself.
+            dialog.get_by_role("button", name="返回").press("Enter")
+            assert f"{when(comet_ended)} 失败 · 额度已用完" in dialog.locator(".state").inner_text()
+            page.keyboard.press("Escape")
+            row("Atlas").locator("button").first.press("Enter")
+            assert f"{when(atlas_ended)} 结束" == dialog.locator(".state").inner_text()
+            dialog.get_by_role("button", name="回到会话").press("Enter")
+            goes(open="codex://threads/older-atlas")
+            page.keyboard.press("Escape")
+            # Whatever was silent for days does not go on by itself.
+            row("Nova").get_by_role("button", name="交给 Codex").press("Enter")
+            text.wait_for()
+            assert "可能已中断，3 天没有新记录" in text.input_value(), text.input_value()
+            assert not dialog.locator(".banner").count(), dialog.inner_text()
+            page.keyboard.press("Escape")
+
+            # It stays open while the user looks at something else.
+            click('nav [title="用量概览"]')
+            click('nav [title="实时监测"]')
+            row("Comet").wait_for()
+            # Whoever goes on with one finds it in the list above, and only there.
+            session.ago = 0
+            session.prompt()
+            page.locator(".sessions tbody", has_text="Comet").wait_for()
+            row("Comet").wait_for(state="detached")
+            row("Atlas").wait_for()
+            assert not hint.count(), "the others have no names to show"
+            picture("older-resumed")
+            fold.press("Enter")
+            listed.wait_for(state="detached")
+            assert not errors, errors
+            print("older-ok")
+
+        def check_reminders():
+            """What the island does by itself: it grows for a moment, and leaves a mark until somebody has looked."""
+            island = find("island.html")
+            shell, strip, notice = (island.locator(sel) for sel in ("#island", "#strip", "#notice"))
+            def says(text, of=strip):
+                of.filter(has_text=re.compile(text)).wait_for(state="attached", timeout=10000)
+            def grows(on=True, timeout=10000):
+                island.locator("#island.notice").wait_for(state="attached" if on else "detached", timeout=timeout)
+            def size():
+                box = shell.bounding_box()
+                return round(box["width"]), round(box["height"])
+            def settles(fits):
+                soon(lambda: fits(*size()))
+                assert fits(*size()), size()
+            def marked(*expected):
+                """The other sessions at the end of the line. Those at work have the first letter of their project."""
+                marks = lambda: strip.locator(".other").evaluate_all("els=>els.map(el=>[el.dataset.state, el.textContent])")
+                soon(lambda: marks() == [[*mark] for mark in expected])
+                assert marks() == [[*mark] for mark in expected], (marks(), strip.text_content())
+            def tell(command, **edit):
+                island.evaluate("([command, edit])=>__TAURI_INTERNALS__.invoke(command, {edit})", [command, edit])
+            def lasts(seconds):
+                tell("island_settings", noticeSeconds=seconds)
+                # The page asks for it once a second.
+                island.wait_for_timeout(1500)
+            def press(part):
+                box = part.bounding_box()
+                island.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            looks = lambda: island.evaluate("track.looks.splice(0)")
+            away = lambda: island.mouse.move(400, 590)
+            cuts = []
+            island.on("request", lambda r: cuts.append(r.post_data_json["rect"]) if r.url.endswith("/island_shape") else None)
+            # What decides whether it hides for those who do not want to see it without a reason.
+            idles = []
+            island.on("request", lambda r: idles.append(r.post_data_json["idle"]) if r.url.endswith("/island_place") else None)
+            def has_nothing_to_say(yes=True):
+                soon(lambda: idles[-1:] == [yes])
+                assert idles[-1:] == [yes], (idles[-3:], strip.text_content())
+            island.evaluate("""()=>{
+                const el = document.querySelector("#island"), now = () => performance.now();
+                window.track = {looks: [], stays: [], frames: [], cuts: [], motions: []};
+                new MutationObserver(() => track.looks.push(el.className)).observe(el, {attributeFilter: ["class"]});
+                new PerformanceObserver((list) => track.cuts.push(...list.getEntries().filter((e) => e.name.endsWith("/island_shape"))
+                    .map((e) => [e.startTime, e.responseEnd]))).observe({type: "resource"});
+                let entered = 0;
+                el.addEventListener("pointerenter", () => { entered = now(); });
+                el.addEventListener("pointerleave", () => track.stays.push(now() - entered));
+                document.addEventListener("animationstart", (e) => track.motions.push(e.animationName));
+                const rim = document.querySelector("#rim");
+                (function look() {
+                    // What can be seen is cut out of the whole window: so far in from the top, the right, the bottom and the left.
+                    const [top, right = top, bottom = top, left = right] = getComputedStyle(rim).clipPath
+                        .match(/^inset\\((.*) round/)[1].split(" ").map(parseFloat);
+                    track.frames.push([now(), left, top, 800 - right, 600 - bottom]);
+                    requestAnimationFrame(look);
+                })();
+            }""")
+            def within():
+                """Windows draws nothing outside of the part that was asked for, so no moment may reach beyond it."""
+                island.wait_for_timeout(1000)
+                seen = island.evaluate("track")
+                spans = sorted(seen["cuts"])
+                assert len(spans) == len(cuts) > 3, (len(spans), len(cuts))
+                frames, checked = seen["frames"], 0
+                for at, left, top, right, bottom in frames:
+                    sure = [i for i, (_, end) in enumerate(spans) if end <= at]
+                    if not sure:
+                        continue
+                    for (begin, _), (x, y, width, height) in zip(spans[sure[-1]:], cuts[sure[-1]:]):
+                        if begin <= at:
+                            checked += 1
+                            assert x - .6 <= left and y - .6 <= top and right <= x + width + .6 and bottom <= y + height + .6, (
+                                at, (left, top, right, bottom), (x, y, width, height))
+                assert checked > 100, (checked, len(frames))
+                # And in the end it is no larger than what can be seen, so that clicks beside it reach what is behind.
+                _, left, top, right, bottom = frames[-1]
+                ends = [left, top, right - left, bottom - top]
+                assert all(abs(a - b) < .01 for a, b in zip(ends, cuts[-1])), (ends, cuts[-1])
+
+            held = browser.contexts[0].new_cdp_session(island)
+            def trembles(on, words, moments):
+                """How far words move to and fro while the edges around them do, in pixels of the screen. Each moment
+                is held and photographed, so the speed of this PC plays no part."""
+                held.send("Animation.enable")
+                held.send("Animation.setPlaybackRate", {"playbackRate": 0})
+                hover(island, on)
+                shots = []
+                for t in moments:
+                    island.evaluate("t=>document.getAnimations().forEach((a)=>{a.pause(); a.currentTime = t})", t)
+                    clip = {"x": 0, "y": 0, "width": 800, "height": 60, "scale": 1}
+                    shots.append(held.send("Page.captureScreenshot", {"format": "png", "clip": clip})["data"])
+                island.evaluate("document.getAnimations().forEach((a)=>a.finish())")
+                held.send("Animation.setPlaybackRate", {"playbackRate": 1})
+                # Where the middle of what is bright is, to a fraction of a pixel. All around it is black.
+                middles = words.evaluate("""async (el, shots)=>{
+                    const range = document.createRange();
+                    range.selectNodeContents(el);
+                    const box = range.getBoundingClientRect();
+                    return Promise.all(shots.map(async (shot)=>{
+                        const image = new Image();
+                        image.src = "data:image/png;base64," + shot;
+                        await image.decode();
+                        const k = image.width / 800, to = new OffscreenCanvas(image.width, image.height).getContext("2d");
+                        to.drawImage(image, 0, 0);
+                        const [width, height] = [Math.ceil(box.width * k) + 6, Math.ceil(box.height * k)];
+                        const {data} = to.getImageData(Math.floor(box.x * k) - 3, Math.floor(box.y * k), width, height);
+                        let [all, x, y] = [0, 0, 0];
+                        for (let i = 0; i < width * height; i++) {
+                            all += data[4 * i];
+                            x += data[4 * i] * (i % width);
+                            y += data[4 * i] * Math.floor(i / width);
+                        }
+                        return [x / all, y / all, all];
+                    }));
+                }""", shots)
+                light = [all for _, _, all in middles]
+                assert min(light) > .8 * max(light) > 0, ("these words were not there all the time", light)
+                return [round(max(at) - min(at), 2) for at in list(zip(*middles))[:2]]
+
+            # Nothing to do: it takes up less room than the line of a session.
+            says("^今日1.90k$")
+            settles(lambda width, height: height == 24)
+            has_nothing_to_say()
+            idle = size()
+            atlas = Codex("island-atlas", "gpt-live", "high", minutes_ago=3, project="Atlas")
+            atlas.start()
+            atlas.ago = 0
+            atlas.call(300)
+            nova = Claude("island-nova", "Nova", minutes_ago=2)
+            nova.prompt()
+            nova.ago = 0
+            nova.plan("one", "two", "three", "four", "five")
+            nova.plan(advance=True)
+            nova.answer(200)
+            # The one that has been at work the longest has the line. The other one is a ring with its letter.
+            says(r"^AtlasCodex300\d\d:\d\dN$")
+            marked(("running", "N"))
+            settles(lambda width, height: height == 30 and width > idle[0])
+            if "--island" in sys.argv:
+                ring = strip.locator(".other")
+                expect(ring.locator("circle").last).to_have_attribute("stroke-dasharray", "30 100")
+                picture("island-two", island)
+
+                # New usage makes the dot beat once. Apart from that nothing moves, however long somebody works.
+                island.evaluate("track.motions = []")
+                beats = lambda: island.evaluate("track.motions.filter(name=>name==='beat').length")
+                atlas.call(100)
+                says(r"^AtlasCodex400")
+                soon(beats)
+                island.wait_for_timeout(2500)
+                assert beats() == 1, island.evaluate("track.motions")
+                assert not island.evaluate("document.getAnimations().length"), "something never comes to rest"
+
+                # Whoever passes over it does not want the card. It only swells a little, at once.
+                plain = size()
+                for attempt in range(6):
+                    looks()
+                    island.evaluate("track.frames = []")
+                    island.mouse.move(400, 10)
+                    island.wait_for_timeout(250)
+                    away()
+                    stay = island.evaluate("track.stays.at(-1)")
+                    if stay < 420:
+                        break
+                    island.wait_for_timeout(1000)
+                assert stay < 420, stay
+                island.wait_for_timeout(800)
+                assert not any("open" in look for look in looks()), "the card opened after " + str(round(stay)) + " ms"
+                wide, high = island.evaluate("[1, 2].map(n=>Math.max(...track.frames.map(f=>f[n+2]-f[n])))")
+                assert plain[0] + 4 <= wide <= plain[0] + 16 and plain[1] + 2 <= high <= plain[1] + 8, (plain, wide, high)
+                settles(lambda *now: now == plain)
+                # Resting on it opens the card. Its edges move and nothing else does, on the way there and back.
+                grown = trembles(True, island.locator(".summary"), range(200, 481, 20))
+                shrunk = trembles(False, strip.locator(".name"), range(170, 391, 20))
+                assert max(grown + shrunk) < .2, ("words tremble by so many pixels", grown, shrunk)
+                # Neither do they go too far at first, nor back on their way.
+                for on in (True, False):
+                    island.evaluate("track.frames = []")
+                    hover(island, on)
+                    island.wait_for_timeout(700)
+                    wide = [round((right - left) * (1 if on else -1), 1) for _, left, _, right, _ in island.evaluate("track.frames")]
+                    assert wide == sorted(wide) and len(set(wide)) > 9, (on, wide)
+
+                # The end of a longer turn: it grows by itself, says so, and goes back after a while.
+                lasts(3)
+                nova.plan(done=[2, 3, 4, 5])
+                nova.answer(300, stop="end_turn")
+                grows()
+                began = time.time()
+                said = " ".join(notice.inner_text().split())
+                assert re.fullmatch(r"Nova 做完了 Claude · 520 · 用时 02:\d\d 去看看", said), said
+                settles(lambda width, height: height == 62 and 280 <= width <= 400)
+                picture("island-notice", island)
+                grows(False)
+                assert 2 < time.time() - began < 5, time.time() - began
+                # The mark stays, and it leads there.
+                says(r"^AtlasCodex400\d\d:\d\d$")
+                marked(("finished", ""))
+                picture("island-mark", island)
+                island.wait_for_timeout(2000)
+                marked(("finished", ""))
+                press(strip.locator(".other"))
+                goes(front="Claude")
+                away()
+                marked()
+
+                # Somebody has to approve. While the pointer is on it, it stays, and the card waits.
+                nova.prompt()
+                nova.does("waiting", "permission prompt")
+                grows()
+                says(r"^Nova等你批准 00:0\dClaude · 另有 1 个在跑去处理$", notice)
+                settles(lambda width, height: height == 62)
+                picture("island-approval", island)
+                looks()
+                def move_on_it():
+                    for x in (370, 400):
+                        island.mouse.move(x, 15)
+                move_on_it()
+                island.wait_for_timeout(4000)
+                assert all("notice" in look and "open" not in look for look in looks()), "it did not stay as it was"
+                assert "notice" in shell.get_attribute("class")
+                away()
+                grows(False, 2000)
+                says(r"^NovaClaude等你批准 00:\d\dA$")
+                nova.does("busy")
+                says("^AtlasCodex400")
+                # When it is settled under the pointer, the card still waits until somebody moves on.
+                nova.does("waiting", "permission prompt")
+                grows()
+                move_on_it()
+                island.wait_for_timeout(700)
+                nova.does("busy")
+                grows(False)
+                island.wait_for_timeout(1000)
+                assert not any("open" in look for look in looks()), "the card came up instead"
+                move_on_it()
+                island.locator("#island.open").wait_for(state="attached", timeout=2000)
+                hover(island, False)
+                # A click on the button is all that somebody wants who has only just got there. The line is below it then.
+                nova.does("waiting", "permission prompt")
+                grows()
+                island.wait_for_timeout(700)
+                looks()
+                box = notice.locator("button").bounding_box()
+                island.mouse.click(box["x"] + 8, box["y"] + 3)
+                goes(front="Claude")
+                island.wait_for_timeout(1000)
+                assert shell.evaluate("el=>el.matches(':hover')"), (box, size())
+                assert not any("open" in look for look in looks()), "the card came up after the click"
+                away()
+                grows(False, 1500)
+                says(r"^AtlasCodex400\d\d:\d\d$")
+                marked()
+                within()
+            else:
+                at_work = r"^NovaClaude2/5210\d\d:\d\d$"
+                # A click that was meant for what was there before does not lead away.
+                island.evaluate("""()=>{
+                    const el = document.querySelector("#island");
+                    new MutationObserver((_, me) => {
+                        if (!el.classList.contains("notice")) return;
+                        me.disconnect();
+                        for (const part of ["#notice", "#notice button"])
+                            for (const type of ["pointerdown", "click"])
+                                document.querySelector(part).dispatchEvent(new PointerEvent(type, {bubbles: true}));
+                        track.early = true;
+                    }).observe(el, {attributeFilter: ["class"]});
+                }""")
+                lasts(15)
+                nova.does("waiting", "permission prompt")
+                grows()
+                soon(lambda: island.evaluate("track.early"))
+                assert island.evaluate("track.early")
+                # What is over now does not take the place of what waits.
+                atlas.end()
+                marked(("finished", ""))
+                assert "Nova" in notice.inner_text() and jumps() == went, (notice.inner_text(), jumps())
+                # Once that is settled, there is nothing to tell any more.
+                nova.does("busy")
+                grows(False, 3000)
+                says(at_work)
+                marked(("finished", ""))
+                hover(island, True)
+                hover(island, False)
+                marked()
+                within()
+
+                # It comes up under a pointer that somebody has left there. That does not hold it.
+                lasts(3)
+                island.mouse.move(400, 45)
+                nova.does("waiting", "permission prompt")
+                grows()
+                grows(False, 5000)
+                away()
+                nova.does("busy")
+                says(at_work)
+
+                # Whoever does not want to be disturbed only gets the mark. So does whoever turned the rest off.
+                def ends_quietly(name):
+                    log = Codex("island-" + name, "gpt-live", "low", minutes_ago=3, project=name)
+                    log.start()
+                    says(f"^{name}Codex0" + r"\d\d:\d\dN$")
+                    looks()
+                    log.ago = 0
+                    log.end()
+                    says(at_work)
+                    marked(("finished", ""))
+                    island.wait_for_timeout(1500)
+                    assert not any("notice" in look for look in looks()), name
+                    hover(island, True)
+                    hover(island, False)
+                    marked()
+                moon = island.locator("#card").get_by_label("免打扰")
+                tell("notify_settings", quiet="hour")
+                expect(moon).to_have_attribute("aria-pressed", "true")
+                ends_quietly("Comet")
+                tell("notify_settings", quiet="off")
+                expect(moon).to_have_attribute("aria-pressed", "false")
+                lasts(0)
+                ends_quietly("Harbor")
+
+                # With nothing else to show the line keeps the last one that ended, for as long as it takes.
+                lasts(3)
+                nova.quit()
+                vega = Claude("island-vega", "Vega", minutes_ago=2)
+                vega.prompt()
+                vega.ago = 0
+                vega.answer(100, stop="end_turn")
+                grows()
+                says(r"^Vega这一轮结束了Claude · 110 · 用时 02:0\d去看看$", notice)
+                grows(False)
+                island.wait_for_timeout(1500)
+                says(r"^VegaClaude本轮110用时02:0\d$")
+                has_nothing_to_say(False)
+                press(strip)
+                goes(front="Claude")
+                away()
+                says(r"^今日2.52k$")
+                settles(lambda width, height: height == 24)
+                has_nothing_to_say()
+
+                # There is room for three of them.
+                crowd = [Codex("island-" + name, "gpt-live", "low", 2 - n / 10, project=name)
+                         for n, name in enumerate(("Orbit", "Pine", "Quill", "Rhea", "Sable"))]
+                for log in crowd:
+                    log.start()
+                says(r"^OrbitCodex0\d\d:\d\dPQR\+1$")
+                picture("island-crowd", island)
+                # Without motion everything is there at once.
+                island.emulate_media(reduced_motion="reduce")
+                crowd[1].ago = 0
+                crowd[1].end("usage_limit_exceeded")
+                grows()
+                assert not island.evaluate("document.getAnimations().length"), "it moves"
+                assert size()[1] == 62, size()
+                says(r"^Pine失败 · 额度已用完Codex · 另有 4 个在跑去看看$", notice)
+                grows(False)
+                says(r"^PineCodex失败 · 额度已用完OQR\+1$")
+                within()
+                # There is nothing left to tell about once the folders are gone.
+                click('nav [title="数据源"]')
+                click(".source .danger")
+                click("dialog .danger")
+                says("^等待日志$")
+            assert not errors, errors
+            print("island-ok" if "--island" in sys.argv else "notices-ok")
+
         def check_rollback():
             """A rolled back conversation counts in full and shows its evidence."""
             logs = []
@@ -1570,9 +2137,10 @@ try:
             wait(".sub")
             check_sessions()
             sys.exit()
-        if quota or both or progress:
+        if quota or both or progress or older or reminders:
             wait(".sub")
-            check_claude() if both else check_tasks() if progress else check_quota()
+            (check_claude if both else check_tasks if progress else check_older if older
+             else check_reminders if reminders else check_quota)()
             page.evaluate("document.title='agentdesk-smoke-ok'")
             process.wait(8)
             sys.exit()
@@ -1635,6 +2203,8 @@ try:
             print("codex-auto-ok")
         overview(1088049)
         wait("canvas")
+        expect(page.locator("nav img")).to_have_count(4)
+        page.wait_for_function("[...document.querySelectorAll('aside img')].every(i=>i.naturalWidth>0)")
         assert "思考强度 中、高" in page.locator(".modelList").inner_text()
         click(".ranking .tabs button:nth-child(2)")
         assert "思考强度 中、高" in page.locator(".ranking").inner_text()

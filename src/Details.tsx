@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { Icon } from './Charts';
+import { Icon, Mark } from './Charts';
 import { pass, receiver, useHandover } from './handover';
 import {
   type Report, type Row, type Counts, type Task, type Tool, effortLabel, leaf, num, path, rules, statuses, toolNames,
@@ -32,7 +32,7 @@ export function Modal({
       }}
     >
       <div className="dialogBody">
-        <div className="between">
+        <div className="between dialogTitle">
           <h2 id="detail-title">{title}</h2>
           <button aria-label="关闭" className="icon" onClick={close}>
             <Icon id="xmark" />
@@ -180,7 +180,7 @@ function Handover({ task, closed, back }: { task: Task; closed: Tool[]; back: ()
 }
 
 /** What is known about a session and what that is based on. */
-export function SessionDetails({ task, now, both, closed, reason, close, jump, events }: {
+export function SessionDetails({ task, now, both, closed, reason, over, close, jump, events }: {
   task: Task;
   now: string;
   /** Whether there is another app that can go on with it. */
@@ -189,11 +189,13 @@ export function SessionDetails({ task, now, both, closed, reason, close, jump, e
   closed: Tool[];
   /** Why its window could not be brought up. */
   reason?: string | null;
+  /** Whether to begin with what goes over to the other app. */
+  over?: boolean;
   close: () => void;
   jump: () => void;
   events: (id: string) => void;
 }) {
-  const [handing, setHanding] = useState<boolean>();
+  const [handing, setHanding] = useState(over);
   const time = (t: string | null) => t?.slice(0, 19).replace('T', ' ');
   if (handing) {
     return (
@@ -262,7 +264,7 @@ export function Events({
   };
   return (
     <section className="card events">
-      <div className="tabs">
+      <div className="tabs" role="group" aria-label="事件状态">
         {(Object.keys(statuses) as (keyof typeof statuses)[]).map((k) => (
           <button key={k} onClick={() => change(k)} aria-pressed={k === status}>
             {statuses[k]} {counts[k]}
@@ -283,9 +285,11 @@ export function Events({
           {r.events.map((e) => (
             <button className="eventRow item" key={e.file + ':' + e.line} onClick={() => open(e)}>
               <span>{e.timestamp?.slice(5, 16).replace('T', ' ') ?? '无日期'}</span>
-              <span title={e.session ?? ''}>
-                {e.session ?? '未知'}
-                <small>{both && toolNames[e.tool] + ' · '}{leaf(e.project)}</small>
+              <span className="eventProject" title={e.session ?? ''}>
+                {both && <Mark tool={e.tool} />}
+                <span>{e.session ?? '未知'}
+                  <small>{both && toolNames[e.tool] + ' · '}{leaf(e.project)}</small>
+                </span>
               </span>
               <span title={e.model ?? '未知'}>
                 {e.model ?? '未知'}

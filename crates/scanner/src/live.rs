@@ -154,6 +154,16 @@ impl Monitor {
     /// Take in everything written since the last poll. A folder that cannot be
     /// listed is an error and changes nothing.
     pub fn poll(&mut self, now: Time) -> io::Result<()> {
+        self.look(now, BATCH)
+    }
+
+    /// The same for whoever does not poll all the time. It leaves no idle log
+    /// for later.
+    pub fn catch_up(&mut self, now: Time) -> io::Result<()> {
+        self.look(now, usize::MAX)
+    }
+
+    fn look(&mut self, now: Time, batch: usize) -> io::Result<()> {
         let roots = slice::from_ref(&self.root);
         let paths = discover(roots, || Ok(()))?;
         // Before the logs, which then know at least as much.
@@ -179,7 +189,7 @@ impl Monitor {
             .collect();
 
         let idle = self.logs.values().filter(|t| t.idle()).count();
-        let rounds = idle.div_ceil(BATCH).max(1);
+        let rounds = idle.div_ceil(batch).max(1);
         self.round = (self.round + 1) % rounds;
         let mut nth = 0;
         for (path, tail) in &mut self.logs {

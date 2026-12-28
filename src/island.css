@@ -2,7 +2,7 @@
 * { box-sizing: border-box; }
 html, body, #root { height: 100%; margin: 0; overflow: hidden; }
 body {
-  color: #f5f6fa;
+  color: #f5f5f7;
   font: 13px/24px 'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
   font-variant-numeric: tabular-nums;
   cursor: default;
@@ -11,54 +11,131 @@ body {
 b { font-weight: 600; }
 .fd-icon { flex: none; width: 15px; height: 15px; stroke-width: 1.9; }
 
-/* Island.tsx waits for these .3s before it takes the click area back in. */
+/* What it is going to be, without any motion. That is where the pointer is on it. Island.tsx puts it there,
+   knows how long the motion takes, and takes the click area back in after that. */
 #island {
+  --glide: cubic-bezier(.32, .72, 0, 1);
+  /* A spring that comes to rest without going too far. */
+  --smooth: linear(0, .014, .051, .102, .162, .226, .292, .357, .42, .479, .535, .586, .633, .676, .714, .749,
+    .78, .808, .832, .854, .873, .889, .904, .917, .928, .938, .946, .954, .96, .966, .97, .975, .978, .981, .984,
+    .986, .988, .99, .991, .993, .994, .995, .995, .996, .997, .997, .998, .998, 1);
+  /* The one of fd/tokens.css, which does. */
+  --bounce: linear(0, .02, .073, .15, .242, .342, .444, .544, .639, .726, .804, .872, .929, .975, 1.012,
+    1.04, 1.06, 1.074, 1.081, 1.084, 1.082, 1.078, 1.072, 1.064, 1.056, 1.048, 1.039, 1.031, 1.024, 1.017, 1.011,
+    1.007, 1.003, .999, .997, .995, .994, .993, .993, .993, .993, .994, .995, .995, .996, .997, .997, .998, 1);
+  --time: .4s;
+  --curve: var(--smooth);
+  position: absolute;
+  /* Without an outline it would fill the window. */
+  visibility: hidden;
+}
+#island.open { --time: .48s; }
+#island.notice { --time: .67s; --curve: var(--bounce); }
+/* What can be seen of it: a line all around, the black inside of that, and what is written there. Each covers the
+   whole window and only its outline moves, which happens on the graphics card and by fractions of a pixel. A box
+   that changes its width would put what is in it in the middle anew for each picture, now one pixel to the left
+   and now one to the right. */
+#rim, #fill, #stage {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 800px;
+  height: 600px;
+  /* The browser would not notice that a moving outline has left the pointer behind. */
+  pointer-events: none;
+  transition: clip-path var(--time) var(--curve);
+}
+#rim { background: color-mix(in srgb, #fff var(--light), #000); }
+#fill { background: #000; }
+#island[data-away] { opacity: 0; }
+#island[data-away] :is(#rim, #fill, #stage) { transition: none; }
+
+#strip, #notice, #card {
   position: absolute;
   top: 0;
-  left: 50%;
-  overflow: hidden;
-  background: #000;
-  border: 1px solid rgb(255 255 255 / 16%);
-  border-top-color: transparent;
-  border-radius: 0 0 16px 16px;
-  transition: .3s cubic-bezier(.32, .72, 0, 1);
-  transition-property: width, height, transform, border-radius;
-}
-#island.float { border-radius: 16px; border-top-color: rgb(255 255 255 / 16%); }
-#island.up { top: auto; bottom: 0; }
-#island[data-away] { opacity: 0; transition: none; }
-
-#strip, #card {
-  position: absolute;
-  top: -1px;
-  left: 50%;
-  transform: translateX(-50%);
   white-space: nowrap;
+  pointer-events: auto;
   will-change: opacity;
-  transition: opacity .15s;
+  transition: .15s;
+  transition-property: opacity, filter;
 }
-.up > #strip, .up > #card { top: auto; bottom: -1px; }
-.open > #strip { opacity: 0; pointer-events: none; }
+.up :is(#strip, #notice, #card) { top: auto; bottom: 0; }
+/* What it showed before blurs away, and the next thing takes shape in its place. */
+:is(.open, .notice) #strip, #island:not(.notice) #notice { opacity: 0; filter: blur(4px); pointer-events: none; }
+.notice #notice { transition-duration: .3s; }
+/* It swells by four pixels under the pointer, with the line in the middle all the way. */
+#island:not(.open, .notice) #strip { transition: .15s, .15s, var(--time) var(--curve); transition-property: opacity, filter, translate; }
+.near #strip { translate: 0 var(--swell); }
+.near.up #strip { translate: 0 calc(-1 * var(--swell)); }
 /* Not quite 0: the browser then paints the card ahead of its first opening. */
-:not(.open) > #card { opacity: .01; pointer-events: none; }
+#island:not(.open) #card { opacity: .001; pointer-events: none; }
 
 #strip { --gap: 10px; display: flex; align-items: center; gap: var(--gap); height: 30px; padding: 0 16px; }
 #island[data-size="compact"] #strip { --gap: 7px; font-size: 12px; padding-inline: 11px; }
 #island[data-size="large"] #strip { --gap: 12px; font-size: 15px; padding-inline: 20px; }
+/* With nothing to do it is out of the way. */
+#island #strip[data-idle] { --gap: 6px; height: 24px; font-size: 12px; padding-inline: 12px; }
+#island[data-size="large"] #strip[data-idle] { --gap: 8px; font-size: 13px; padding-inline: 14px; }
+.words { display: flex; align-items: center; gap: var(--gap); animation: words .3s var(--glide); }
+@keyframes words { from { opacity: 0; filter: blur(4px); translate: 0 3px; } }
 #strip .name { max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
-#strip .fd-icon { color: #2cb570; stroke-width: 2.4; }
+#strip .fd-icon { color: #30d158; stroke-width: 2.4; }
+/* The others, each as small as it gets: how far it is, around its letter, or what has become of it. */
+.others { display: flex; align-items: center; gap: 4px; }
+.other {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  animation: pop .67s var(--bounce);
+}
+@keyframes pop { from { opacity: 0; scale: .5; } }
+.other svg:not(.fd-icon) { position: absolute; inset: 0; fill: none; stroke: #3a3a3c; stroke-width: 2; rotate: -90deg; }
+.other circle + circle { stroke: #3c9eff; transition: stroke-dasharray .3s; }
+.other:not([data-state='running'], [data-state='finished']) { background: #ff9230; color: #000; font-size: 13px; }
+.other[data-state='failed'] { background: #ff6b65; }
+/* The circle of this icon fills 20 of its 24 pixels. */
+#strip .other .fd-icon, .sign .fd-icon { width: 24px; height: 24px; margin: -2px; color: #30d158; --fd-icon-cut: #000; }
 /* How far it is, along the lower edge. The last pixel belongs to the border. */
-.edge { position: absolute; bottom: 1px; left: 0; height: 2px; background: #51a6ff; transition: width .3s; }
-.dim, :is([data-state='interrupted'], [data-state='finished'], [data-state='idle']) { color: #adb2c0; }
-.dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: #606675; }
-.dot[data-state='running'] { background: #2cb570; }
-.dot[data-state='stalled'] { background: #d28e05; }
-.dot:is([data-state='approval'], [data-state='asking']) { background: #ffb340; }
-.dot[data-state='failed'] { background: #ff6b63; }
-.doing { color: #adb2c0; }
-.doing:is([data-state='approval'], [data-state='asking']) { color: #ffb340; }
-.doing[data-state='failed'] { color: #ff6b63; }
-.badge { padding: 0 7px; border-radius: 9px; background: #30333c; font-size: 12px; line-height: 18px; }
+.edge { position: absolute; bottom: 1px; left: 0; height: 2px; background: #3c9eff; transition: width .3s, translate var(--time) var(--curve); }
+.near .edge { translate: 0 var(--swell); }
+
+/* What it says by itself, larger than the line and much smaller than the card. */
+#notice {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: max-content;
+  min-width: 296px;
+  max-width: 400px;
+  height: 62px;
+  padding: 0 14px 0 16px;
+  line-height: 20px;
+}
+#island[data-size="large"] #notice { min-width: 340px; max-width: 460px; height: 70px; font-size: 15px; line-height: 24px; }
+#notice > div { flex: 1; min-width: 0; }
+#notice .space + .dim { overflow: hidden; font-size: 12px; line-height: 18px; text-overflow: ellipsis; }
+#notice button { flex: none; width: auto; height: 28px; padding: 0 12px; border-radius: 14px; background: #2c2c2e; color: #3c9eff; font-size: 12px; }
+#notice button:hover { background: #3a3a3c; }
+.sign { flex: none; display: grid; place-items: center; width: 20px; animation: pop .67s var(--bounce); }
+.sign .dot { width: 12px; height: 12px; }
+.dim, :is([data-state='interrupted'], [data-state='finished'], [data-state='idle']) { color: #aeaeb2; }
+.dot { flex: none; position: relative; width: 8px; height: 8px; border-radius: 50%; background: #636366; }
+.beat::after { content: ''; position: absolute; inset: 0; border-radius: 50%; background: inherit; opacity: 0; animation: beat .9s ease-out; }
+@keyframes beat { from { opacity: .7; } to { opacity: 0; scale: 3; } }
+.dot[data-state='running'] { background: #30d158; }
+.dot[data-state='stalled'] { background: #ff9230; }
+.dot:is([data-state='approval'], [data-state='asking']) { background: #ff9230; }
+.dot[data-state='failed'] { background: #ff6b65; }
+.doing { color: #aeaeb2; }
+.doing:is([data-state='approval'], [data-state='asking']) { color: #ff9230; }
+.doing[data-state='failed'] { color: #ff6b65; }
+.badge { padding: 0 7px; border-radius: 9px; background: #3a3a3c; font-size: 12px; line-height: 18px; }
 
 #card {
   width: 424px;
@@ -67,10 +144,11 @@ b { font-weight: 600; }
   scrollbar-width: none;
 }
 /* Beside the buttons. */
-.summary { padding-right: 92px; color: #adb2c0; }
+.summary { display: flex; align-items: center; gap: 8px; padding-right: 92px; color: #f5f5f7; font-weight: 600; }
+#island img { pointer-events: none; }
 /* Each session is a way to its window. */
 section { margin: 0 -8px 4px; padding: 0 8px; border-radius: 8px; line-height: 21px; }
-section:hover { background: #1d1f26; }
+section:hover { background: #1c1c1e; }
 .space { display: flex; align-items: center; gap: 8px; }
 .space > :not(.dot) { overflow: hidden; text-overflow: ellipsis; }
 .space > b { max-width: 150px; }
@@ -79,38 +157,38 @@ section:hover { background: #1d1f26; }
 .progress { padding-left: 16px; }
 .space > span + button { margin-left: auto; }
 /* To the other app. */
-section button { flex: none; width: auto; height: 20px; padding: 0 8px; background: #24262d; color: #51a6ff; font-size: 12px; }
-section button:hover:enabled { background: #30333c; }
-section button:disabled { color: #8b90a0; cursor: default; }
+section button { flex: none; width: auto; height: 20px; padding: 0 8px; background: #2c2c2e; color: #3c9eff; font-size: 12px; }
+section button:hover:enabled { background: #3a3a3c; }
+section button:disabled { color: #98989f; cursor: default; }
 .steps { display: flex; gap: 4px; margin: 3px 0 2px; }
-.steps i { flex: 1; min-width: 0; height: 4px; border-radius: 2px; background: #30333c; }
-.steps [data-stage='done'] { background: #2cb570; }
-.steps [data-stage='doing'] { background: #51a6ff; }
+.steps i { flex: 1; min-width: 0; height: 4px; border-radius: 2px; background: #3a3a3c; }
+.steps [data-stage='done'] { background: #30d158; }
+.steps [data-stage='doing'] { background: #3c9eff; }
 .row { display: grid; grid-template-columns: minmax(0, 1fr) 56px 44px 92px; gap: 10px; text-align: right; }
 .row > :first-child { padding-left: 16px; overflow: hidden; text-align: left; text-overflow: ellipsis; }
-.head { color: #8b90a0; font-size: 12px; line-height: 18px; }
+.head { color: #98989f; font-size: 12px; line-height: 18px; }
 .context { display: grid; grid-template-columns: 48px 1fr; align-items: center; gap: 8px; }
-.context > span { height: 4px; border-radius: 2px; background: #30333c; overflow: hidden; }
-.context i { display: block; height: 100%; background: #51a6ff; }
+.context > span { height: 4px; border-radius: 2px; background: #3a3a3c; overflow: hidden; }
+.context i { display: block; height: 100%; background: #3c9eff; }
 .way { display: flex; justify-content: space-between; align-items: center; width: calc(100% + 16px); height: 24px;
   margin: 2px -8px 0; padding: 0 5px 0 24px; border-radius: 8px; }
 .way .fd-icon { width: 13px; }
 /* A panel that takes the place of the sessions for a while. */
-.title { display: flex; align-items: center; gap: 4px; padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid #2a2c34; }
+.title { display: flex; align-items: center; gap: 4px; padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid #3a3a3c; }
 .title > b { font-size: 15px; }
 .title > :last-child { margin-left: auto; }
 .title > button { margin-left: -8px; }
-.title .dim b { color: #f5f6fa; }
+.title .dim b { color: #f5f5f7; }
 .past section { margin-bottom: 6px; }
 .past section > :last-child { padding-left: 23px; }
 .past section > :last-child > :first-child { flex: 1; }
 .lead { flex: none; display: grid; place-items: center; width: 15px; }
-.lead .fd-icon { color: #2cb570; stroke-width: 2.4; }
+.lead .fd-icon { color: #30d158; stroke-width: 2.4; }
 .over { white-space: normal; }
-.over dl { margin: 0 0 8px; padding: 8px 12px; border-radius: 10px; background: #18191e; line-height: 20px; }
+.over dl { margin: 0 0 8px; padding: 8px 12px; border-radius: 10px; background: #1c1c1e; line-height: 20px; }
 .over dl > :not(.dim) { display: grid; grid-template-columns: 52px 1fr; gap: 8px; }
 .over dl > div + div { margin-top: 4px; }
-.over dt { color: #8b90a0; }
+.over dt { color: #98989f; }
 .over dd {
   display: -webkit-box;
   margin: 0;
@@ -119,36 +197,36 @@ section button:disabled { color: #8b90a0; cursor: default; }
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
 }
-.over p { margin: 8px 0 0; color: #adb2c0; line-height: 18px; }
-.over [data-warning] { color: #ffb340; }
-.over [data-failed] { color: #ff6b63; }
+.over p { margin: 8px 0 0; color: #aeaeb2; line-height: 18px; }
+.over [data-warning] { color: #ff9230; }
+.over [data-failed] { color: #ff6b65; }
 .send { display: flex; gap: 8px; }
-.send button { width: auto; height: 28px; padding: 0 14px; border-radius: 8px; background: #24262d; color: #f5f6fa; }
-.send button:hover:enabled { background: #30333c; }
-.send .primary { background: #0067da; color: #fff; font-weight: 600; }
-.send .primary:hover:enabled { background: #0a77f0; }
+.send button { width: auto; height: 28px; padding: 0 14px; border-radius: 14px; background: #2c2c2e; color: #f5f5f7; }
+.send button:hover:enabled { background: #3a3a3c; }
+.send .primary { background: #1e6ef4; color: #fff; font-weight: 600; }
+.send .primary:hover:enabled { background: #1063e8; }
 .send button:disabled { opacity: .5; cursor: default; }
 footer {
   display: flex;
   justify-content: space-between;
   margin-top: 8px;
   padding-top: 8px;
-  border-top: 1px solid #2a2c34;
-  color: #adb2c0;
+  border-top: 1px solid #3a3a3c;
+  color: #aeaeb2;
 }
-footer b { color: #f5f6fa; }
+footer b { color: #f5f5f7; }
 
-.dot[data-level='low'] { background: #ffb340; }
-.dot[data-level='out'] { background: #ff6b63; }
-:is(b, .quota span)[data-level='low'] { color: #ffb340; }
-:is(b, .quota span)[data-level='out'] { color: #ff6b63; }
+.dot[data-level='low'] { background: #ff9230; }
+.dot[data-level='out'] { background: #ff6b65; }
+:is(b, .quota span)[data-level='low'] { color: #ff9230; }
+:is(b, .quota span)[data-level='out'] { color: #ff6b65; }
 
 /* A footnote below the tokens, as dim as the head of the list. */
 .quotas {
   display: grid;
   grid-template-columns: repeat(3, max-content) 1fr;
   column-gap: 12px;
-  color: #8b90a0;
+  color: #98989f;
   font-size: 12px;
   line-height: 18px;
 }
@@ -166,13 +244,13 @@ button {
   border: 0;
   border-radius: 6px;
   background: none;
-  color: #adb2c0;
+  color: #aeaeb2;
   font: inherit;
   cursor: pointer;
 }
-button:hover { background: #24262d; color: #fff; }
-button[aria-pressed='true'] { color: #51a6ff; }
+button:hover { background: #2c2c2e; color: #fff; }
+button[aria-pressed='true'] { color: #3c9eff; }
 
 @media (prefers-reduced-motion: reduce) {
-  #island, #strip, #card, .edge { transition: none; }
+  *, ::after { transition: none !important; animation: none !important; }
 }

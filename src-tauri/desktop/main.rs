@@ -245,6 +245,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .invoke_handler(tauri::generate_handler![
             app::dashboard,
             app::live,
+            app::week,
             app::cancel,
             app::update_source,
             startup::login_startup,

@@ -1,18 +1,21 @@
-import { useEffect, useState } from 'react';
+import { type KeyboardEvent, useEffect, useReducer, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Icon, Mark, scaleLabel } from './Charts';
+import { Icon, Mark, Spark, scaleLabel } from './Charts';
+import { pass } from './handover';
 import {
-  type Counts, type LiveView, type Quota, type Step, type Task, type Tool, type Totals,
+  type Counts, type LiveView, type Quota, type Step, type Task, type Tool, type Totals, type Week,
   effortLabel, leaf, num, path, shortNames, toolNames, tools,
 } from './model';
-import { asOf, details, historical, level, origins, percentLeft, quotaOf, windowName } from './quota';
-import { doing, gone, keyOf, label, outcome, progress, status, waits } from './sessions';
+import { asOf, dayOf, details, historical, level, moment, origins, percentLeft, quotaOf, windowName } from './quota';
+import { doing, ending, gone, keyOf, label, outcome, progress, status, waits } from './sessions';
 
 type Model = { tool: Tool; model: string | null };
 /** Which models hold the two colors of each tool. Free places are undefined. */
 type Colors = Record<Tool, (string | null | undefined)[]>;
 type Live = { view?: LiveView | null; colors: Colors; error: string };
 type Paint = (of: Model) => string;
+/** Show what is known of a session, or at once what goes over to the other app. */
+type Open = (task: Task, over?: boolean) => void;
 
 /** A model keeps its color for as long as it is on the page. In the table it only gets one that is left over. */
 function assign(colors: Colors, view: LiveView | null): Colors {
@@ -69,12 +72,18 @@ export const several = (view: LiveView) => view.tools.length > 1;
 const tokens = (c: Counts) => c.input_tokens + c.output_tokens;
 
 /** What is left of a subscription in as few words as possible. Only what runs low has a color. */
-export function Remains({ quota, now }: { quota: Quota; now: string }) {
+export function Remains({ quota, now, rings }: { quota: Quota; now: string; rings?: boolean }) {
   const since = asOf(quota, now);
   return (
     <>
       {quota.windows.map((w) => (
         <span key={w.minutes} data-level={w.left == null || historical(quota) ? undefined : level(w.left)}>
+          {rings && w.left != null && !historical(quota) && (
+            <svg className="balance" viewBox="0 0 16 16" aria-hidden="true">
+              <circle cx="8" cy="8" r="6" />
+              <circle cx="8" cy="8" r="6" pathLength="100" strokeDasharray={w.left + ' 100'} />
+            </svg>
+          )}
           {windowName(w.minutes)} {w.left == null ? '已重置' : percentLeft(w.left)}
         </span>
       ))}
@@ -89,7 +98,9 @@ export function Bar({ steps }: { steps: Step[] }) {
 }
 
 /** What one tool is doing and what it used. What it has left is a footnote that tells more when pointed at. */
-function AppCard({ view, tool }: { view: LiveView; tool: Tool }) {
+function AppCard({ view, tool, minutes, peak }: {
+  view: LiveView; tool: Tool; minutes: number[]; peak: number;
+}) {
   const offline = view.offline.includes(tool);
   const tasks = view.tasks.filter((t) => t.tool === tool);
   // The first one is the most urgent.
@@ -107,13 +118,18 @@ function AppCard({ view, tool }: { view: LiveView; tool: Tool }) {
         {([['今日', today], ['近 5 分钟', recent]] as const).map(([title, { total, input, output }]) => (
           <div key={title}>
             <span>{title}</span>
-            <strong>{num(total)}</strong>
+            <strong className={num(total).length > 10 ? 'longValue' : undefined}>{num(total)}</strong>
             <small><span>输入 {num(input)}</span> <span>输出 {num(output)}</span></small>
           </div>
         ))}
       </div>
+      {peak > 0 && (
+        <div className="activity" title={toolNames[tool] + ' · 近 30 分钟每分钟用量'}>
+          <Spark points={minutes} peak={peak} />
+        </div>
+      )}
       <div className="quota" tabIndex={0}>
-        {quota ? <><span>额度剩余</span><Remains quota={quota} now={view.now} /></> : '暂无额度数据'}
+        {quota ? <><span>额度剩余</span><Remains quota={quota} now={view.now} rings /></> : '暂无额度数据'}
         <div className="tip">
           {(quota ? details(quota, view.now) : [origins[tool].missing]).map((line) => <div key={line}>{line}</div>)}
         </div>
@@ -122,8 +138,28 @@ function AppCard({ view, tool }: { view: LiveView; tool: Tool }) {
   );
 }
 
+/** Both plots share a scale. Sum models within each minute before comparing tools. */
+function UsageCards({ view }: { view: LiveView }) {
+  const count = view.chart[0]?.minutes.length ?? 0;
+  const series = followed(view).map((tool) => {
+    const minutes = Array<number>(count).fill(0);
+    for (const row of view.chart) {
+      if (row.tool === tool) row.minutes.forEach((n, i) => { minutes[i] += n; });
+    }
+    return { tool, minutes };
+  });
+  const peak = Math.max(0, ...series.flatMap((row) => row.minutes));
+  return (
+    <div className="apps" data-both={several(view) || undefined}>
+      {series.map(({ tool, minutes }) => (
+        <AppCard key={tool} view={view} tool={tool} minutes={minutes} peak={peak} />
+      ))}
+    </div>
+  );
+}
+
 /** What happened while nobody was there, until it is put away. */
-function Summary({ view, open }: { view: LiveView; open: (task: Task) => void }) {
+function Summary({ view, open }: { view: LiveView; open: Open }) {
   const [closed, setClosed] = useState<string>(localStorage.awayClosed);
   const { away } = view;
   if (!away || away.to === closed) return null;
@@ -169,87 +205,201 @@ function Progress({ task }: { task: Task }) {
   );
 }
 
-function Sessions({ view, paint, open }: { view: LiveView; paint: Paint; open: (task: Task) => void }) {
-  if (!view.tasks.length) {
-    return (
-      <section className="card">
-        <h2>会话</h2>
-        <p className="noMatches">
-          近 30 分钟没有调用。{followed(view).map((tool) => toolNames[tool]).join(' 或 ')}
-          {' '}开始工作后会自动出现在这里。
-        </p>
-      </section>
-    );
+/** Days that are listed at first. Most who look for a session look for one of yesterday. */
+const DAYS = 2;
+
+/** The sessions of the last week that have left the list above. They are read when somebody asks for them. */
+function Older({ view, open }: { view: LiveView; open: Open }) {
+  // Until the app ends, also when the user looks at other pages.
+  const [shown, setShown] = useState(sessionStorage.older === 'on');
+  const [week, setWeek] = useState<Week>();
+  const [error, setError] = useState('');
+  const [all, setAll] = useState(false);
+  const [asked, ask] = useReducer((n: number) => n + 1, 0);
+  const above = view.tasks.map(keyOf);
+  // Changes when a session leaves the list, and when somebody goes on with an old one.
+  const known = [...view.tools, ...[...above].sort()].join('\n');
+  useEffect(() => {
+    // They may have got their names.
+    window.addEventListener('notify-changed', ask);
+    return () => window.removeEventListener('notify-changed', ask);
+  }, []);
+  useEffect(() => {
+    if (!shown) return;
+    let active = true;
+    invoke<Week>('week')
+      .then((week) => { if (active) { setWeek(week); setError(''); } })
+      .catch((e) => { if (active) setError(String(e)); });
+    return () => { active = false; };
+  }, [shown, asked, known]);
+  // One that has just ended can still be running in what was read before.
+  const tasks = week?.tasks.filter((task) => task.state !== 'running' && !above.includes(keyOf(task))) ?? [];
+  const days: [string, Task[]][] = [];
+  for (const task of tasks) {
+    const day = dayOf(task.since, view.now);
+    if (days.at(-1)?.[0] !== day) days.push([day, []]);
+    days.at(-1)![1].push(task);
   }
+  const listed = all ? days : days.slice(0, DAYS);
+  const rest = tasks.length - listed.reduce((n, [, of]) => n + of.length, 0);
   return (
-    <section className="card">
-      <h2>会话</h2>
-      <table className="sessions">
-        <thead>
-          <tr>
-            <th scope="col">模型</th>
-            <th scope="col">本轮用量</th>
-            <th scope="col">最近一次</th>
-            <th scope="col" title="最近一次调用占模型上下文窗口的比例">上下文</th>
-          </tr>
-        </thead>
-        {view.tasks.map((task) => (
-          <tbody key={keyOf(task)} data-state={task.state}>
-            <tr>
-              <th colSpan={4} scope="rowgroup">
-                <button title={path(task.project ?? '未知') + ' · 查看会话详情'} onClick={() => open(task)}>
-                  {several(view) ? <Mark tool={task.tool} /> : <Icon id="folder-fill" />}
-                  <b>{leaf(task.project)}</b>
-                  <small>
-                    {[several(view) && toolNames[task.tool], label(task, view.now), path(task.project ?? '')]
-                      .filter(Boolean).join(' · ')}
-                  </small>
-                  <span className="state">{status(task, view.now)}</span>
-                  <Icon id="chevron-right" />
-                </button>
-              </th>
-            </tr>
-            <Progress task={task} />
-            {task.models.map((m, i) => (
-              <tr key={i && JSON.stringify([m.model, m.reasoning_effort])}>
-                <th scope="row" title={m.model ?? undefined}>
-                  <i style={{ background: paint({ tool: task.tool, model: m.model }) }} />
-                  {m.model ?? '未知模型'}
-                  <small>
-                    {[
-                      m.reasoning_effort && '思考强度 ' + effortLabel(m.reasoning_effort),
-                      i > 0 && (m.sessions > 1 ? m.sessions + ' 个子会话' : '子会话'),
-                      m.state !== task.state && status({ ...m, tool: task.tool }, view.now),
-                    ].filter(Boolean).join(' · ')}
-                  </small>
-                </th>
-                <td title={m.turn ? split(m.turn) : undefined}><b>{num(m.turn?.total)}</b></td>
-                <td>{num(m.last && tokens(m.last))}</td>
-                <td>
-                  {m.context == null ? '—' : (
-                    <div className="share">
-                      <span><i style={{ width: Math.min(100, 100 * m.context) + '%' }} /></span>
-                      <span>{Math.round(100 * m.context)}%</span>
-                    </div>
-                  )}
-                </td>
-              </tr>
+    <>
+      <button className="fold" aria-expanded={shown} onClick={() => {
+        sessionStorage.older = shown ? 'off' : 'on';
+        setShown(!shown);
+        setAll(false);
+      }}>
+        <Icon id="clock" />
+        <b>更早的会话</b>
+        <small>近 7 天{several(view) && '，没做完的可以交给另一个应用'}</small>
+        <Icon id={shown ? 'chevron-up' : 'chevron-down'} />
+      </button>
+      {shown && (
+        <div className="older">
+          {error && (
+            <p role="alert">没能读取更早的会话。{error}<button className="link" onClick={ask}>重试</button></p>
+          )}
+          {!week && !error && <p className="noMatches" role="status">正在读取近 7 天的日志…</p>}
+          {week && !tasks.length && <p className="noMatches">近 7 天没有别的会话</p>}
+          {tasks.length > 0 && !week!.names && (
+            <p>
+              分不清是哪个会话时，可以打开「显示会话名称和步骤」。
+              <button className="link" onClick={() => window.dispatchEvent(new Event('open-settings'))}>打开设置</button>
+            </p>
+          )}
+          {listed.map(([day, tasks]) => (
+            <section key={day}>
+              <h3>{day}</h3>
+              {tasks.map((task) => (
+                <div key={keyOf(task)} data-state={task.state}>
+                  <button title={path(task.project ?? '未知') + ' · 查看会话详情'} onClick={() => open(task)}>
+                    {several(view) ? <Mark tool={task.tool} /> : <Icon id="folder-fill" />}
+                    <b>{leaf(task.project)}</b>
+                    <small>
+                      {[label(task, task.since), task.state !== 'finished' && progress(task)?.words, path(task.project ?? '')]
+                        .filter(Boolean).join(' · ')}
+                    </small>
+                    <time>{moment(task.since, task.since)}</time>
+                    <span className="state">{ending(task)}</span>
+                  </button>
+                  {several(view) && <button className="hand" onClick={() => open(task, true)} {...pass(task, view.closed)} />}
+                </div>
+              ))}
+            </section>
+          ))}
+          {rest > 0 && <button className="link" onClick={() => setAll(true)}>显示更多 · 还有 {rest} 个</button>}
+        </div>
+      )}
+    </>
+  );
+}
+
+function Sessions({ view, paint, open }: { view: LiveView; paint: Paint; open: Open }) {
+  const [filter, setFilter] = useState<'all' | 'waiting' | 'running'>('all');
+  const groups = {
+    all: view.tasks,
+    waiting: view.tasks.filter(waits),
+    running: view.tasks.filter((t) => t.state === 'running'),
+  };
+  const tasks = groups[filter];
+  return (
+    <section className="card sessionPanel">
+      <div className="between">
+        <h2>会话</h2>
+        {view.tasks.length > 0 && (
+          <div className="tabs" role="group" aria-label="会话状态">
+            {([['all', '全部'], ['waiting', '等你处理'], ['running', '正在调用']] as const).map(([key, title]) => (
+              <button key={key} aria-pressed={filter === key} onClick={() => setFilter(key)}>
+                {title} {groups[key].length}
+              </button>
             ))}
-          </tbody>
-        ))}
-      </table>
+          </div>
+        )}
+      </div>
+      {!view.tasks.length ? (
+        <div className="idleSessions">
+          <img src="/agentdesk.png" width="48" height="48" alt="" />
+          <p>
+            近 30 分钟没有调用。{followed(view).map((tool) => toolNames[tool]).join(' 或 ')}
+            {' '}开始工作后会自动出现在这里。
+          </p>
+        </div>
+      ) : !tasks.length ? (
+        <div className="noMatches" role="status">
+          {filter === 'waiting' ? '当前没有等你处理的会话' : '当前没有正在调用的会话'}
+          <button className="link" onClick={() => setFilter('all')}>查看全部</button>
+        </div>
+      ) : (
+        <table className="sessions" aria-label="会话用量">
+          <thead>
+            <tr>
+              <th scope="col">模型</th>
+              <th scope="col">本轮用量</th>
+              <th scope="col">最近一次</th>
+              <th scope="col" title="最近一次调用占模型上下文窗口的比例">上下文</th>
+            </tr>
+          </thead>
+          {tasks.map((task) => (
+            <tbody key={keyOf(task)} data-state={task.state}>
+              <tr>
+                <th colSpan={4} scope="rowgroup">
+                  <button title={path(task.project ?? '未知') + ' · 查看会话详情'} onClick={() => open(task)}>
+                    {several(view) ? <Mark tool={task.tool} /> : <Icon id="folder-fill" />}
+                    <b>{leaf(task.project)}</b>
+                    <small>
+                      {[several(view) && toolNames[task.tool], label(task, view.now), path(task.project ?? '')]
+                        .filter(Boolean).join(' · ')}
+                    </small>
+                    <span className="state">{status(task, view.now)}</span>
+                    <Icon id="chevron-right" />
+                  </button>
+                </th>
+              </tr>
+              <Progress task={task} />
+              {task.models.map((m, i) => (
+                <tr key={i && JSON.stringify([m.model, m.reasoning_effort])}>
+                  <th scope="row" title={m.model ?? undefined}>
+                    <i style={{ background: paint({ tool: task.tool, model: m.model }) }} />
+                    {m.model ?? '未知模型'}
+                    <small>
+                      {[
+                        m.reasoning_effort && '思考强度 ' + effortLabel(m.reasoning_effort),
+                        i > 0 && (m.sessions > 1 ? m.sessions + ' 个子会话' : '子会话'),
+                        m.state !== task.state && status({ ...m, tool: task.tool }, view.now),
+                      ].filter(Boolean).join(' · ')}
+                    </small>
+                  </th>
+                  <td title={m.turn ? split(m.turn) : undefined}><b>{num(m.turn?.total)}</b></td>
+                  <td>{num(m.last && tokens(m.last))}</td>
+                  <td>
+                    {m.context == null ? '—' : (
+                      <div className="share">
+                        <span><i style={{ width: Math.min(100, 100 * m.context) + '%' }} /></span>
+                        <span>{Math.round(100 * m.context)}%</span>
+                      </div>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          ))}
+        </table>
+      )}
+      <Older view={view} open={open} />
     </section>
   );
 }
 
 /** Round steps that cover `peak` with at most four lines above zero. */
 function ticks(peak: number) {
+  if (peak <= 0) return [0, 1];
   const size = 10 ** Math.floor(Math.log10(peak / 4));
   const step = Math.max(1, size * [1, 2, 2.5, 5, 10].find((n) => n * size * 4 >= peak)!);
   return Array.from({ length: Math.ceil(peak / step) + 1 }, (_, i) => i * step);
 }
 
 function Minutes({ view, colors, paint }: { view: LiveView; colors: Colors; paint: Paint }) {
+  const [cursor, setCursor] = useState<number>();
   const layer = (of: Model) => 3 * tools.indexOf(of.tool) + place(colors, of);
   // Stacked by color, so that a model stays in its layer.
   const series = [...view.chart].sort((a, b) => layer(a) - layer(b));
@@ -268,6 +418,24 @@ function Minutes({ view, colors, paint }: { view: LiveView; colors: Colors; pain
   });
   const lines = count ? ticks(Math.max(...columns.map((c) => c.total))) : [];
   const height = (n: number) => (100 * n) / lines[lines.length - 1] + '%';
+  // Keep one tab stop as the chart rolls forward. Skip minutes with no readings.
+  const readings = columns.filter((column) => column.total > 0);
+  const current = readings.find((column) => column.minute === cursor) ?? readings.at(-1);
+  function navigate(event: KeyboardEvent<HTMLDivElement>) {
+    const bars = [...event.currentTarget.querySelectorAll<HTMLElement>('[tabindex]')];
+    const index = bars.indexOf(event.target as HTMLElement);
+    if (index < 0) return;
+    let next: number;
+    switch (event.key) {
+      case 'ArrowLeft': next = index - 1; break;
+      case 'ArrowRight': next = index + 1; break;
+      case 'Home': next = 0; break;
+      case 'End': next = bars.length - 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    bars[next]?.focus();
+  }
   return (
     <section className="card">
       <div className="between">
@@ -285,12 +453,13 @@ function Minutes({ view, colors, paint }: { view: LiveView; colors: Colors; pain
       {!count ? <p className="noMatches">近 30 分钟没有调用</p> : (
         <div className="minutes">
           {lines.map((n) => <span key={n} style={{ bottom: height(n) }}>{scaleLabel(n)}</span>)}
-          <div>
+          <div role="group" aria-label="每分钟用量，用左右方向键查看有调用的分钟" onKeyDown={navigate}>
             {columns.map(({ minute, time, parts, total }, i) => (
               <div
                 key={minute}
                 role="img"
-                tabIndex={total ? 0 : undefined}
+                tabIndex={total ? (current?.minute === minute ? 0 : -1) : undefined}
+                onFocus={() => setCursor(minute)}
                 aria-label={`${time} 用量 ${num(total)}` + parts.map((p) => `，${p.model ?? '未知模型'} ${num(p.value)}`).join('')}
               >
                 {parts.map((p) => (
@@ -347,7 +516,7 @@ export function LivePage({ live: { view, colors, error }, busy, connect, open }:
   live: Live;
   busy: boolean;
   connect: (action: 'auto' | 'choose') => void;
-  open: (task: Task) => void;
+  open: Open;
 }) {
   const paint: Paint = (of) => `var(--${of.tool}-${place(colors, of)})`;
   return (
@@ -363,9 +532,7 @@ export function LivePage({ live: { view, colors, error }, busy, connect, open }:
       )}
       {view && (
         <>
-          <div className="apps" data-both={several(view) || undefined}>
-            {followed(view).map((tool) => <AppCard key={tool} view={view} tool={tool} />)}
-          </div>
+          <UsageCards view={view} />
           <Summary view={view} open={open} />
           <Sessions view={view} paint={paint} open={open} />
           <Minutes view={view} colors={colors} paint={paint} />
@@ -377,7 +544,7 @@ export function LivePage({ live: { view, colors, error }, busy, connect, open }:
       )}
       {view === null && !busy && (
         <section className="card empty">
-          <Icon id="tray" />
+          <img src="/agentdesk.png" width="88" height="88" alt="" />
           <h2>尚未加载日志</h2>
           <p>自动查找本机的 Claude Code 和 Codex 会话，或选择存放 JSONL 日志的文件夹。</p>
           <div className="emptyActions">

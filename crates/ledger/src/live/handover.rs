@@ -1,80 +1,143 @@
 //! What another assistant has to know to go on with a session. Its log is only
 //! read for this when the user asks for it, and nothing of it is written down.
+mod wording;
+
 use super::{
-    Session,
-    claude::{blocks, text},
-    steps::{Stage, Step, relative},
+    Session, State, Time,
+    claude::blocks,
+    steps::{Step, relative},
 };
 use crate::{
     Tool,
     claude::{self, NO_MODEL},
-    input::label,
+    input::{label, time},
 };
 use serde_json::Value;
 use std::{
-    borrow::Cow,
     collections::HashSet,
     fs::File,
     io::{self, BufRead, BufReader},
-    path::Path,
+    mem,
+    path::{Path, PathBuf},
 };
 
-/// The latest prompts, which say what is wanted now.
-const RECENT: usize = 3;
-
-/// How much there is room for: characters, or items of a list.
-#[derive(Clone, Copy)]
-struct Room {
-    /// Each of the recent prompts. The last one gets twice as much.
-    prompt: usize,
-    /// How many of those before, and how much of each.
-    older: usize,
-    brief: usize,
-    said: usize,
-    steps: usize,
-    files: usize,
-}
-
-/// From all that is worth telling down to what any link has room for.
-const ROOMS: [Room; 5] = [
-    room(4000, 12, 300, 2000, 60, 40),
-    room(1200, 6, 120, 800, 30, 20),
-    room(600, 4, 80, 400, 20, 15),
-    room(300, 2, 60, 200, 15, 10),
-    room(120, 0, 60, 100, 8, 5),
-];
-
-const fn room(
-    prompt: usize,
-    older: usize,
-    brief: usize,
-    said: usize,
-    steps: usize,
-    files: usize,
-) -> Room {
-    Room {
-        prompt,
-        older,
-        brief,
-        said,
-        steps,
-        files,
-    }
-}
+/// Shows a box below a finished turn of Claude, just before its closing words.
+const WRAP_UP: &str = "mcp__ccd_turn__wrap_up";
 
 pub struct Handover {
     /// Who worked on it until now.
     pub tool: Tool,
-    /// What the user wrote, in that order.
-    prompts: Vec<String>,
-    pub steps: Vec<Step>,
-    /// The latest words of the assistant.
+    /// From the first request to the one that counts now.
+    rounds: Vec<Round>,
+    /// What was said since the last step of the work.
+    answer: Answer,
+    /// Whether the latest turn came to its end with that.
+    ended: bool,
+    /// The latest words about the request that counts now.
     said: Option<String>,
-    /// Changed files in the folder, going from there. The latest come first.
+    summary: Option<Summary>,
+    /// Whether the log goes on where another one ended. The first requests are
+    /// only in its summary then.
+    continued: bool,
+    pub steps: Vec<Step>,
+    /// Whether they were listed for that request.
+    listed: bool,
+    /// Files in the folder that were changed for it, going from there. The
+    /// latest come first.
     pub files: Vec<String>,
+    /// Those that were changed before and are still there.
+    earlier: Vec<String>,
     /// Where the work goes on.
     pub folder: Option<String>,
     branch: Option<String>,
+}
+
+/// One request of the user with everything that belongs to it.
+struct Round {
+    /// What the assistant had said before.
+    before: Answer,
+    request: Request,
+    more: Vec<More>,
+    /// When the work on it began, unless it was already going on.
+    since: Option<Time>,
+}
+
+struct Request {
+    words: String,
+    /// Not something that the program says for the user.
+    own: bool,
+    /// It was a button, which stands for a label and what is below it.
+    chosen: bool,
+    pictures: usize,
+    /// Where they are, as far as the log says so.
+    places: Vec<PathBuf>,
+}
+
+/// What came up before the work was done.
+enum More {
+    Added(Request),
+    /// A question in a dialog and the answer to it.
+    Settled(String, String),
+}
+
+/// What the assistant says when it is done.
+#[derive(Default)]
+struct Answer {
+    words: Option<String>,
+    /// From the box: how it ended, what is up to the user, and what the
+    /// buttons send.
+    recap: Option<String>,
+    ask: Option<String>,
+    buttons: Vec<String>,
+}
+
+/// What Claude Code writes for itself when its context is full.
+struct Summary {
+    words: String,
+    at: Option<Time>,
+    /// Whether the work that it is about still goes on.
+    fresh: bool,
+}
+
+impl Request {
+    fn new(words: String) -> Self {
+        Self {
+            words,
+            own: true,
+            chosen: false,
+            pictures: 0,
+            places: Vec::new(),
+        }
+    }
+}
+
+impl Answer {
+    fn read(input: &Value) -> Self {
+        let written = |actions: &Value| serde_json::from_str::<Value>(actions.as_str()?).ok();
+        let actions = written(&input["actions"]).unwrap_or_else(|| input["actions"].clone());
+        let button = |action: &Value| {
+            let line = label(&action["line"]).unwrap_or_default();
+            Some(format!("{}\n{line}", label(&action["label"])?))
+        };
+        Self {
+            words: None,
+            recap: label(&input["recap"]),
+            ask: label(&input["ask"]),
+            buttons: blocks(&actions).iter().filter_map(button).collect(),
+        }
+    }
+
+    /// Whether a prompt is what one of the buttons sends.
+    fn offers(&self, prompt: &str) -> bool {
+        let same = |a: &str, b: &str| a.split_whitespace().eq(b.split_whitespace());
+        let label = |button: &str| button.lines().next().is_some_and(|l| same(l, prompt));
+        self.buttons.iter().any(|b| same(b, prompt) || label(b))
+    }
+
+    /// All that it said, or at least how it ended.
+    fn whole(&self) -> Option<&String> {
+        self.words.as_ref().or(self.recap.as_ref())
+    }
 }
 
 impl Handover {
@@ -86,53 +149,119 @@ impl Handover {
         };
         let mut found = Self {
             tool,
-            prompts: Vec::new(),
-            steps: Vec::new(),
+            rounds: Vec::new(),
+            answer: Answer::default(),
+            ended: false,
             said: None,
+            summary: None,
+            continued: false,
+            steps: Vec::new(),
+            listed: false,
             files: Vec::new(),
+            earlier: Vec::new(),
             folder: None,
             branch: None,
         };
+        // What only says to go on has to do if there is nothing else.
+        let mut nudge = None;
         let mut file = BufReader::with_capacity(1 << 20, File::open(log)?);
         let mut row = Vec::new();
         while file.read_until(b'\n', &mut row)? > 0 {
             // The last one may still be on its way.
             if let Ok(row) = serde_json::from_slice(&row) {
-                session.take(&row);
-                match tool {
+                let ended = session.take(&row) && session.finished();
+                let request = match tool {
                     Tool::Codex => found.codex(&row),
                     Tool::Claude => found.claude(&row, log),
+                };
+                if let Some(request) = request {
+                    nudge = found.ask(request, time(&row)).or(nudge);
                 }
+                found.ended |= ended;
+                found.listed |= session.work.listed;
             }
             row.clear();
+        }
+        if let Some(request) = nudge.filter(|_| found.rounds.is_empty()) {
+            found.rounds.push(Round::new(request));
         }
         if tool == Tool::Codex {
             found.folder.clone_from(&session.project);
         }
-        if let Some(folder) = found.folder.take() {
-            let folder = folder.trim_start_matches(r"\\?\");
-            let mut files: Vec<_> = session.work.files.iter().collect();
-            files.sort_by(|(a, at), (b, bt)| (bt, a).cmp(&(at, b)));
-            let mut seen = HashSet::new();
-            let inside = files.iter().filter_map(|(file, _)| relative(folder, file));
-            let once = inside.filter(|file| seen.insert(file.to_lowercase()));
-            found.files = once.collect();
-            found.folder = Some(folder.to_owned());
-        }
+        found.sort_files(&session);
         found.steps = session.work.steps;
-        // A zero in it would be the end of the text for whoever pastes it.
-        let steps = found.steps.iter_mut().filter_map(|step| step.text.as_mut());
-        let texts = found.prompts.iter_mut().chain(&mut found.said).chain(steps);
-        for text in texts {
-            text.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
-        }
         Ok(found)
     }
 
-    fn claude(&mut self, row: &Value, log: &Path) {
+    fn sort_files(&mut self, session: &Session) {
+        let Some(folder) = self.folder.take() else {
+            return;
+        };
+        let folder = folder.trim_start_matches(r"\\?\");
+        let since = self.rounds.last().and_then(|round| round.since);
+        let mut files: Vec<_> = session.work.files.iter().collect();
+        files.sort_by(|(a, at), (b, bt)| (bt, a).cmp(&(at, b)));
+        let mut seen = HashSet::new();
+        for (file, at) in files {
+            let Some(name) = relative(folder, file) else {
+                continue;
+            };
+            if !seen.insert(name.to_lowercase()) {
+                continue;
+            }
+            if since.is_none_or(|since| *at >= since) {
+                self.files.push(name);
+            } else if Path::new(file).exists() {
+                self.earlier.push(name);
+            }
+        }
+        self.folder = Some(folder.to_owned());
+    }
+
+    /// Whether the assistant is done with the request that counts now.
+    fn answered(&self) -> bool {
+        self.ended || self.answer.recap.is_some()
+    }
+
+    /// The user wrote something. As long as the work goes on it belongs to the
+    /// same request, and is handed back if it only says to go on.
+    fn ask(&mut self, request: Request, at: Option<Time>) -> Option<Request> {
+        let answered = self.answered();
+        let nudge = !answered && request.pictures == 0 && wording::goes_on(&request.words);
+        if nudge || !request.own {
+            return Some(request);
+        }
+        if let Some(round) = self.rounds.last_mut().filter(|_| !answered) {
+            // The same words can stand in a log twice, once for the page and
+            // once for the model.
+            if round.latest().words != request.words {
+                round.more.push(More::Added(request));
+            }
+            return None;
+        }
+        let mut round = Round::new(request);
+        if answered {
+            round.before = mem::take(&mut self.answer);
+            round.request.chosen = round.before.offers(&round.request.words);
+            round.since = at;
+            (self.said, self.ended, self.listed) = (None, false, false);
+            if let Some(summary) = &mut self.summary {
+                summary.fresh = false;
+            }
+        }
+        self.rounds.push(round);
+        None
+    }
+
+    fn says(&mut self, words: String) {
+        self.said = Some(words.clone());
+        self.answer.words = Some(words);
+    }
+
+    fn claude(&mut self, row: &Value, log: &Path) -> Option<Request> {
         // Older versions wrote what helpers do into the same log.
         if row["isSidechain"] == true {
-            return;
+            return None;
         }
         if let Some(cwd) = label(&row["cwd"]) {
             let place = claude::workplace(&cwd, log);
@@ -140,9 +269,24 @@ impl Handover {
         }
         let branch = label(&row["gitBranch"]).filter(|name| name != "HEAD");
         self.branch = branch.or_else(|| self.branch.take());
-        let message = &row["message"];
+        let content = &row["message"]["content"];
         match row["type"].as_str() {
-            Some("user") => self.ask(claude_prompt(row)),
+            Some("user") if row["isCompactSummary"] == true => {
+                self.continued |= self.rounds.is_empty();
+                self.summary = Some(Summary {
+                    words: words(content),
+                    at: time(row),
+                    fresh: true,
+                });
+            }
+            Some("user") => {
+                if let Some(round) = self.rounds.last_mut() {
+                    round.settle(&row["toolUseResult"]);
+                    round.place(&words(content));
+                }
+                let own = row["appContinue"] != true && row["turnOrigin"] != "auto_continuation";
+                return claude_prompt(row).map(|request| Request { own, ..request });
+            }
             // Written while the assistant was busy.
             Some("attachment") => {
                 let queued = &row["attachment"];
@@ -151,221 +295,119 @@ impl Handover {
                     && queued["isMeta"] != true
                     && (queued["origin"].is_null() || queued["origin"]["kind"] == "human");
                 if own {
-                    self.ask(plain(text(&queued["prompt"])));
+                    return written(&queued["prompt"]);
                 }
             }
-            Some("assistant") if message["model"] != NO_MODEL => {
-                let words = blocks(&message["content"]).iter().rev();
-                let last = words.filter_map(|b| label(&b["text"])).next();
-                self.said = last.or_else(|| self.said.take());
+            Some("assistant") if row["message"]["model"] != NO_MODEL => {
+                for block in blocks(content) {
+                    if let Some(words) = label(&block["text"]) {
+                        self.says(words);
+                    } else if block["type"] != "tool_use" {
+                        continue;
+                    } else if block["name"] == WRAP_UP {
+                        self.answer = Answer::read(&block["input"]);
+                    } else {
+                        // There was more to do.
+                        self.answer = Answer::default();
+                        self.ended = false;
+                    }
+                }
             }
             _ => {}
         }
+        None
     }
 
-    fn codex(&mut self, row: &Value) {
+    fn codex(&mut self, row: &Value) -> Option<Request> {
         let p = &row["payload"];
         if row["type"] == "session_meta" && self.branch.is_none() {
             self.branch = label(&p["git"]["branch"]);
         }
         if row["type"] != "event_msg" {
-            return;
+            return None;
         }
         let item = &p["item"];
         match (p["type"].as_str(), item["type"].as_str()) {
-            (Some("item_completed"), Some("UserMessage")) => self.ask(codex_prompt(item)),
+            (Some("item_completed"), Some("UserMessage")) => {
+                return codex_prompt(item).map(Request::new);
+            }
             (Some("item_completed"), Some("AgentMessage")) => {
-                let words = joined(blocks(&item["content"]));
-                self.said = Some(words)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| self.said.take());
+                let words = words(&item["content"]);
+                if !words.is_empty() {
+                    self.says(words);
+                }
             }
             // So far as older versions wrote them.
-            (Some("user_message"), _) => self.ask(label(&p["message"])),
+            (Some("user_message"), _) => return label(&p["message"]).map(Request::new),
             (Some("agent_message"), _) => {
-                self.said = label(&p["message"]).or_else(|| self.said.take());
+                if let Some(words) = label(&p["message"]) {
+                    self.says(words);
+                }
             }
             _ => {}
         }
+        None
     }
+}
 
-    /// The same words can stand in a log twice, once for the page and once for
-    /// the model.
-    fn ask(&mut self, prompt: Option<String>) {
-        if let Some(prompt) = prompt
-            && self.prompts.last() != Some(&prompt)
-        {
-            self.prompts.push(prompt);
+impl Session {
+    /// Whether the latest turn came to its normal end.
+    fn finished(&self) -> bool {
+        let end = self.turn.as_ref().and_then(|turn| turn.end.as_ref());
+        end.is_some_and(|end| end.state == State::Finished)
+    }
+}
+
+impl Round {
+    fn new(request: Request) -> Self {
+        Self {
+            before: Answer::default(),
+            request,
+            more: Vec::new(),
+            since: None,
         }
     }
 
-    /// What the user wants, in the latest words that say so. "Go on" does not.
-    pub fn goal(&self) -> Option<String> {
-        let says = |prompt: &&String| {
-            let brief = prompt.chars().count() <= 30;
-            let nudges = ["继续", "接着", "可以", "好的", "ontinue", "o on", "esume"];
-            !(brief && nudges.iter().any(|word| prompt.contains(word)))
-        };
-        let last = self.prompts.iter().rev().find(says);
-        last.or(self.prompts.last()).map(|words| line(words))
+    /// What the user wrote last.
+    fn latest(&self) -> &Request {
+        self.added().last().unwrap_or(&self.request)
     }
 
-    /// The latest words of the assistant, in one line as well.
-    pub fn said(&self) -> Option<String> {
-        self.said.as_deref().map(line)
+    fn added(&self) -> impl DoubleEndedIterator<Item = &Request> {
+        self.more.iter().filter_map(|more| match more {
+            More::Added(request) => Some(request),
+            More::Settled(..) => None,
+        })
     }
 
-    fn left(&self) -> bool {
-        self.steps.iter().any(|step| step.stage != Stage::Done)
-    }
-
-    /// The longest text that fits. `why` is the reason to hand it over, `over`
-    /// says that the last turn came to its end.
-    pub fn write(
-        &self,
-        why: Option<&str>,
-        over: bool,
-        fits: impl Fn(&str) -> bool,
-    ) -> Option<String> {
-        let mut texts = ROOMS.iter().map(|room| self.text(why, over, room));
-        texts.find(|text| fits(text))
-    }
-
-    fn text(&self, why: Option<&str>, over: bool, room: &Room) -> String {
-        let name = self.tool.name();
-        let look = "先看一下改过的文件和 git 状态，确认现状，";
-        let done = over && !self.left();
-        let mut text = if done {
-            format!("在 {name} 做过的基础上继续。{look}不要重做已完成的部分。\n")
-        } else if self.left() {
-            format!(
-                "接着做 {name} 没做完的任务。{look}再从没做完的步骤继续，不要重做已完成的部分。\n"
-            )
-        } else {
-            format!("接着做 {name} 没做完的任务。{look}再继续，不要重做已完成的部分。\n")
-        };
-        self.add_prompts(&mut text, room);
-        self.add_steps(&mut text, room);
-        if let Some(said) = &self.said {
-            text += &format!("\n## {name} 最后说\n\n{}\n", cut(said.trim(), room.said));
-        }
-        if !self.files.is_empty() {
-            text += "\n## 改过的文件（来自日志，不含命令改的）\n\n";
-            for file in self.files.iter().take(room.files) {
-                text += &format!("- {}\n", code(file));
-            }
-            if self.files.len() > room.files {
-                text += &format!("- 等 {} 个\n", self.files.len());
-            }
-        }
-        let mut facts = Vec::new();
-        facts.extend(why.map(|why| format!("停下的原因：{why}\n")));
-        let named = |what, name: &String| format!("{what}：{}\n", code(name));
-        facts.extend(self.folder.as_ref().map(|dir| named("项目目录", dir)));
-        facts.extend(self.branch.as_ref().map(|name| named("分支", name)));
-        if !facts.is_empty() {
-            text.push('\n');
-            text += &facts.concat();
-        }
-        if done {
-            text += "\n接下来要做的是：";
-        }
-        text
-    }
-
-    fn add_prompts(&self, text: &mut String, room: &Room) {
-        let all = self.prompts.len();
-        if all == 0 {
-            return;
-        }
-        *text += "\n## 我的要求";
-        *text += if all > 1 {
-            "（从早到晚，以最后一条为准）\n\n"
-        } else {
-            "\n\n"
-        };
-        let recent = all.saturating_sub(RECENT);
-        let older = recent.saturating_sub(room.older);
-        for (i, prompt) in self.prompts.iter().enumerate() {
-            // The first one says what it is all about.
-            if i > 0 && i < older {
+    /// Take in the answers of a dialog, if this is the result of one.
+    fn settle(&mut self, result: &Value) {
+        for question in blocks(&result["questions"]) {
+            let Some(question) = label(&question["question"]) else {
                 continue;
-            }
-            if i > 1 && i == older {
-                *text += &format!("   （省略 {} 条）\n", older - 1);
-            }
-            let words = if i < recent {
-                cut(&line(prompt), room.brief).into_owned()
-            } else {
-                let share = if i + 1 == all { 2 } else { 1 };
-                cut(prompt.trim(), share * room.prompt).replace('\n', "\n   ")
             };
-            *text += &format!("{}. {words}\n", i + 1);
+            if let Some(answer) = label(&result["answers"][&question]) {
+                self.more.push(More::Settled(question, answer));
+            }
         }
     }
 
-    fn add_steps(&self, text: &mut String, room: &Room) {
-        if self.steps.is_empty() {
-            return;
-        }
-        *text += "\n## 进展\n\n";
-        // What is done can be left out first.
-        let open = self.steps.iter().position(|s| s.stage != Stage::Done);
-        let open = open.unwrap_or(self.steps.len());
-        let skip = self.steps.len().saturating_sub(room.steps).min(open);
-        if skip > 0 {
-            *text += &format!("- [x] 前 {skip} 步\n");
-        }
-        for (i, step) in self.steps.iter().enumerate().skip(skip).take(room.steps) {
-            let mark = if step.stage == Stage::Done { "x" } else { " " };
-            let words = step.text.as_deref().unwrap_or_default();
-            *text += &format!("- [{mark}] 第 {} 步 {}", i + 1, cut(words, 80));
-            *text += if step.stage == Stage::Doing {
-                "（做到这一步）\n"
-            } else {
-                "\n"
-            };
-        }
-        if self.steps.len() > skip + room.steps {
-            *text += &format!("- [ ] 等 {} 步\n", self.steps.len());
-        }
-    }
-}
-
-/// All of it in one line. Next to a full-width mark there is no need for a space.
-fn line(text: &str) -> String {
-    const MARKS: &[char] = &[
-        '，', '。', '、', '；', '：', '！', '？', '（', '）', '“', '”',
-    ];
-    let mut line = String::with_capacity(text.len());
-    for word in text.split_whitespace() {
-        if !line.is_empty() && !line.ends_with(MARKS) && !word.starts_with(MARKS) {
-            line.push(' ');
-        }
-        line += word;
-    }
-    line
-}
-
-/// A name that stays as it is where the text is shown with its formatting:
-/// `__init__.py` would turn bold, and `\.` lose its first half.
-fn code(name: &str) -> String {
-    if name.contains('`') {
-        format!("`` {name} ``")
-    } else {
-        format!("`{name}`")
-    }
-}
-
-fn cut(text: &str, length: usize) -> Cow<'_, str> {
-    match text.char_indices().nth(length) {
-        Some((end, _)) => format!("{}……（已截短）", text[..end].trim_end()).into(),
-        None => text.into(),
+    /// A note behind a prompt says where its pictures are.
+    fn place(&mut self, note: &str) {
+        let added = self.more.iter_mut().rev().find_map(|more| match more {
+            More::Added(request) => Some(request),
+            More::Settled(..) => None,
+        });
+        let latest = added.unwrap_or(&mut self.request);
+        let places = note.split("[Image: source: ").skip(1);
+        let places = places.filter_map(|place| Some(place.split_once(']')?.0.into()));
+        let missing = latest.pictures.saturating_sub(latest.places.len());
+        latest.places.extend(places.take(missing));
     }
 }
 
 /// Take out what the program put into a prompt for the model.
-fn plain(prompt: &str) -> Option<String> {
+fn plain(prompt: &str) -> String {
     const NOTE: (&str, &str) = ("<system-reminder>", "</system-reminder>");
     let (mut rest, mut words) = (prompt, String::new());
     while let Some((before, note)) = rest.split_once(NOTE.0) {
@@ -373,8 +415,7 @@ fn plain(prompt: &str) -> Option<String> {
         rest = note.split_once(NOTE.1).map_or("", |(_, after)| after);
     }
     words += rest;
-    let words = words.trim();
-    (!words.is_empty()).then(|| words.to_owned())
+    words.trim().to_owned()
 }
 
 /// What stands between two tags.
@@ -383,24 +424,38 @@ fn inside<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     Some(rest.split_once(&format!("</{tag}>"))?.0.trim())
 }
 
-fn claude_prompt(row: &Value) -> Option<String> {
+/// All the text of a message.
+fn words(content: &Value) -> String {
+    let texts = blocks(content).iter().filter_map(|b| b["text"].as_str());
+    let texts = texts.chain(content.as_str());
+    texts.collect::<Vec<_>>().join("\n").trim().to_owned()
+}
+
+/// What the user wrote and how many pictures came with it.
+fn written(content: &Value) -> Option<Request> {
+    let request = Request {
+        pictures: blocks(content)
+            .iter()
+            .filter(|b| b["type"] == "image")
+            .count(),
+        ..Request::new(plain(&words(content)))
+    };
+    (request.pictures > 0 || !request.words.is_empty()).then_some(request)
+}
+
+fn claude_prompt(row: &Value) -> Option<Request> {
     let content = &row["message"]["content"];
-    let parts = blocks(content);
     let own = row["isMeta"] != true
-        && row["isCompactSummary"] != true
         && row["promptSource"] != "system"
-        && !parts.iter().any(|b| b["type"] == "tool_result");
+        && !blocks(content).iter().any(|b| b["type"] == "tool_result");
     if !own {
         return None;
     }
-    let words = content
-        .as_str()
-        .map_or_else(|| joined(parts), str::to_owned);
-    let words = plain(&words)?;
+    let request = written(content)?;
     // A command that the user typed can come with a wish.
-    if let Some(name) = inside(&words, "command-name") {
-        let wish = inside(&words, "command-args").filter(|wish| !wish.is_empty())?;
-        return Some(format!("{name} {wish}"));
+    if let Some(name) = inside(&request.words, "command-name") {
+        let wish = inside(&request.words, "command-args").filter(|wish| !wish.is_empty())?;
+        return Some(Request::new(format!("{name} {wish}")));
     }
     let notes = [
         "[Request interrupted by user",
@@ -410,23 +465,13 @@ fn claude_prompt(row: &Value) -> Option<String> {
         "<side-sessions-event",
         "<ci-monitor-event",
     ];
-    if notes.iter().any(|note| words.starts_with(note)) {
-        return None;
-    }
-    match parts.iter().filter(|b| b["type"] == "image").count() {
-        0 => Some(words),
-        n => Some(format!("{words}\n（原来附了 {n} 张图片，没有带过来）")),
-    }
-}
-
-fn joined(parts: &[Value]) -> String {
-    let texts = parts.iter().filter_map(|part| part["text"].as_str());
-    texts.collect::<Vec<_>>().join("\n").trim().to_owned()
+    let note = notes.iter().any(|note| request.words.starts_with(note));
+    (!note).then_some(request)
 }
 
 fn codex_prompt(item: &Value) -> Option<String> {
     let parts = blocks(&item["content"]);
-    let words = joined(parts);
+    let words = words(&item["content"]);
     if let Some(reply) = inside(&words, "send_user_message_question_reply") {
         let answers: Vec<Value> = serde_json::from_str(reply).ok()?;
         let line = |a: &Value| {

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { Icon } from './Charts';
 import { Modal } from './Details';
 import { moment } from './quota';
 
@@ -101,7 +102,7 @@ export function Settings({ theme, setTheme, close }: {
   return (
     <Modal title="设置" close={close}>
       <div className="preferences">
-        <h3>常规</h3>
+        <h3><Icon id="gear-fill" />常规</h3>
         <fieldset>
           <Toggle title="开机自启" hint="登录 Windows 后自动运行，主窗口隐藏到托盘。"
             checked={startup ?? false} change={login} disabled={startup === undefined} />
@@ -134,7 +135,7 @@ export function Settings({ theme, setTheme, close }: {
             </label>
           )}
         </fieldset>
-        <h3>通知</h3>
+        <h3><Icon id="bell-fill" />通知</h3>
         {notify && (
           <fieldset>
             <Toggle title="Windows 通知" checked={notify.enabled} change={(enabled) => tell({ enabled })}
@@ -163,7 +164,7 @@ export function Settings({ theme, setTheme, close }: {
                     <small>
                       {notify.until
                         ? moment(notify.until, new Date().toISOString()) + ' 自动关闭'
-                        : '期间不弹通知和摘要，灵动岛照常显示。'}
+                        : '期间不弹通知和摘要，灵动岛只留记号，不放大。'}
                     </small>
                   </span>
                   <select value={notify.quiet}
@@ -183,7 +184,7 @@ export function Settings({ theme, setTheme, close }: {
             )}
           </fieldset>
         )}
-        <h3>灵动岛</h3>
+        <h3><Icon id="window" />灵动岛</h3>
         {island && (
           <fieldset disabled={saving}>
             <Toggle title="显示灵动岛" hint="关闭后仍在后台监测，可从托盘重新开启。"
@@ -203,7 +204,7 @@ export function Settings({ theme, setTheme, close }: {
               </select>
             </label>
             <label>
-              <span>提示停留时间<small>一轮结束或可能中断时，在收起的一行里提示。</small></span>
+              <span>提示停留时间<small>结束、失败或等你处理时放大这么久，关闭后只留记号。</small></span>
               <select value={island.noticeSeconds} onChange={(e) => save({ noticeSeconds: Number(e.target.value) })}>
                 {[0, 3, 5, 10, 15].map((n) => <option key={n} value={n}>{n ? n + ' 秒' : '关闭'}</option>)}
               </select>

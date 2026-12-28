@@ -24,16 +24,16 @@ export function Icon({ id }: { id: string }) {
 export function Mark({ tool }: { tool: Tool }) {
   return (
     <svg className="mark" data-tool={tool} viewBox="0 0 24 24" role="img" aria-label={toolNames[tool]}>
-      <path d={tool === 'claude' ? 'M12 4v16M5.1 8l13.8 8M18.9 8 5.1 16' : 'm6 8 4 4-4 4M13 16h5'} />
+      <path d={tool === 'claude' ? 'M12 4v16M4 12h16M6.35 6.35l11.3 11.3M6.35 17.65l11.3-11.3' : 'm5 7 5 5-5 5M13 17h6'} />
     </svg>
   );
 }
 
-export function Spark({ points }: { points: (number | null)[] }) {
+export function Spark({ points, peak }: { points: (number | null)[]; peak?: number }) {
   const id = useId();
   if (points.length < 2 || points.includes(null)) return null;
   const values = points as number[];
-  const max = Math.max(...values, 1);
+  const max = peak ?? Math.max(...values, 1);
   const step = 88 / (values.length - 1);
   const d = values.map((n, i) => {
     const y = 28 - (25 * n) / max;
@@ -50,7 +50,7 @@ export function Spark({ points }: { points: (number | null)[] }) {
         </linearGradient>
       </defs>
       <path d={d + ' V34 H2 Z'} fill={'url(#' + id + ')'} />
-      <path d={d} stroke="currentColor" strokeWidth="2" strokeLinecap="round" fill="none" />
+      <path d={d} stroke="currentColor" strokeWidth="2" vectorEffect="non-scaling-stroke" strokeLinecap="round" fill="none" />
     </svg>
   );
 }
@@ -87,7 +87,7 @@ export function Trend({
   // As everywhere, a tool keeps its color. With only one connected there is nothing to tell apart.
   const label = (of: Tool) => `--${of}-${dark ? 0 : 1}`;
   const [first, second, tag] = both && tool ? [`--${tool}-0`, `--${tool}-2`, label(tool)]
-    : ['--chart', '--chart-alt', '--fd-tint'];
+    : ['--chart', '--chart-alt', '--fd-tint-text'];
   const layers: Layer[] = apart
     ? tools.map((of) => ({
       name: toolNames[of], color: `--${of}-0`, label: label(of), values: entries.map((x) => x?.split[of]?.total ?? 0),
@@ -127,9 +127,11 @@ export function Trend({
         symbol: 'circle',
         lineStyle: { width: 3, color: ink },
         areaStyle: apart ? undefined : {
+          // Production CSS can shorten a hex color to three digits.
+          opacity: 0.34,
           color: {
             type: 'linear', x: 0, y: 0, x2: 0, y2: 1,
-            colorStops: [{ offset: 0, color: ink + '55' }, { offset: 1, color: ink + '03' }],
+            colorStops: [{ offset: 0, color: ink }, { offset: 1, color: 'transparent' }],
           },
         },
         data: layer.values.map((value, j) => ({
