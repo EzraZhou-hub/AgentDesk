@@ -6,11 +6,16 @@ use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 /// Normalized file snapshot. Contains no raw line bytes or conversation data.
 #[derive(Default, Serialize, Deserialize)]
 pub struct Log {
+    /// Length and time of the file when it was read, compressed or not. Caches
+    /// from before 0.6.1 do not have it.
+    #[serde(default)]
+    version: Option<(u64, SystemTime)>,
     offset: u64,
     lines: usize,
     project: Option<String>,
@@ -114,6 +119,14 @@ pub(crate) fn time(row: &Value) -> Option<DateTime<Local>> {
     Some(time.with_timezone(&Local))
 }
 
+/// The time of a file, unless it is from before 1970. Some tools leave one when
+/// they copy or unpack, and no cache could hold it.
+pub(crate) fn storable(time: io::Result<SystemTime>) -> Option<SystemTime> {
+    let time = time.ok()?;
+    time.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    Some(time)
+}
+
 /// Only complaints from the decoder count. A failed disk read or allocation
 /// says nothing about the archive and must not be remembered as damage.
 fn is_damage(err: &io::Error) -> bool {
@@ -125,6 +138,8 @@ fn is_damage(err: &io::Error) -> bool {
 pub enum ReadMode {
     Full,
     Appended,
+    /// The same rows in a file with another time, which is worth keeping.
+    Verified,
     Unchanged,
 }
 
@@ -178,7 +193,8 @@ impl Log {
     }
 
     /// Caller must bind prior state to the same file identity, mode and rules.
-    /// Verify every byte of the old prefix, including any unfinished tail.
+    /// A file with the same length and time is taken as it was. In any other,
+    /// every byte that was read before is verified, including any unfinished tail.
     pub fn read(
         path: PathBuf,
         file: File,
@@ -186,14 +202,25 @@ impl Log {
         prior: Option<Self>,
         check: impl Fn() -> io::Result<()>,
     ) -> io::Result<(Self, ReadMode)> {
-        let size = file.metadata()?.len();
-        if is_archive(&path) {
-            return Self::unpack(path, file, size, synthetic, prior, check);
-        }
-        Self::parse(path, file, size, synthetic, prior, check)
+        let info = file.metadata()?;
+        let size = info.len();
+        let version = storable(info.modified()).map(|time| (size, time));
+        let prior = match prior {
+            Some(old) if old.path == path && version.is_some() && old.version == version => {
+                return Ok((old, ReadMode::Unchanged));
+            }
+            prior => prior,
+        };
+        let (mut log, mode) = if is_archive(&path) {
+            Self::unpack(path, file, size, synthetic, prior, check)?
+        } else {
+            Self::parse(path, file, size, synthetic, prior, check)?
+        };
+        log.version = version;
+        Ok((log, mode))
     }
 
-    /// Decode an archive only when its own bytes changed. Rows are streamed,
+    /// Decode an archive only if its own bytes changed. Rows are streamed,
     /// so memory holds the longest line rather than the whole log.
     fn unpack(
         path: PathBuf,
@@ -207,7 +234,7 @@ impl Log {
         hash_bytes(&mut file, &mut hash, size, &check)?;
         let archive = Some(hash.finalize().to_hex().to_string());
         if let Some(old) = prior.filter(|p| p.path == path && p.archive == archive) {
-            return Ok((old, ReadMode::Unchanged));
+            return Ok((old, ReadMode::Verified));
         }
         file.rewind()?;
         hash.reset();
@@ -256,7 +283,7 @@ impl Log {
             hash_bytes(&mut file, &mut complete, old.bytes - old.offset, &check)?;
             if complete.finalize().to_hex().as_str() == old.digest {
                 if size == old.bytes {
-                    return Ok((old, ReadMode::Unchanged));
+                    return Ok((old, ReadMode::Verified));
                 }
                 file.seek(SeekFrom::Start(old.offset))?;
                 old.observations
@@ -464,7 +491,15 @@ pub fn discover(roots: &[PathBuf], check: impl Fn() -> io::Result<()>) -> io::Re
     let mut paths = std::collections::BTreeSet::new();
     let mut dirs = roots.to_vec();
     while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(dir)? {
+        let entries = match fs::read_dir(&dir) {
+            // Old sessions can be cleaned up after their folder was listed. If
+            // a root is gone as well, nothing is known about the logs.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && roots.iter().all(|r| r.exists()) => {
+                continue;
+            }
+            entries => entries?,
+        };
+        for entry in entries {
             check()?;
             let entry = entry?;
             // Windows lists these with the name. Asking by path would open every file.

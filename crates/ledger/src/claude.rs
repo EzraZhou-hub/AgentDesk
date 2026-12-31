@@ -3,7 +3,7 @@
 //! change. What does not fit any more goes to review instead of counting as zero.
 use crate::{
     Event, Ledger, ReadMode, Source, Status, Tool, Usage,
-    input::{Issue, hash_bytes, label},
+    input::{Issue, hash_bytes, label, storable},
     read_all,
 };
 use chrono::{DateTime, Local};
@@ -289,7 +289,7 @@ impl Log {
         check: impl Fn() -> io::Result<()>,
     ) -> io::Result<(Self, ReadMode)> {
         let info = file.metadata()?;
-        let (size, modified) = (info.len(), info.modified().ok());
+        let (size, modified) = (info.len(), storable(info.modified()));
         let mut hash = blake3::Hasher::new();
         let mut mode = ReadMode::Full;
         let mut log = Self {
@@ -316,7 +316,7 @@ impl Log {
             }
         }
         file.seek(SeekFrom::Start(log.bytes))?;
-        (log.created, log.modified) = (info.created().ok(), modified);
+        (log.created, log.modified) = (storable(info.created()), modified);
         let rest = io::Read::take(file, size - log.bytes);
         log.follow(BufReader::with_capacity(1 << 20, rest), hash, check)?;
         if log.bytes != size {

@@ -2,7 +2,8 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Icon, Mark } from './Charts';
 import { pass, receiver, useHandover } from './handover';
 import {
-  type Report, type Row, type Counts, type Task, type Tool, effortLabel, leaf, num, path, rules, statuses, toolNames,
+  type Report, type Row, type Counts, type Task, type Tool,
+  effortLabel, leaf, num, parent, path, rules, size, statuses, toolNames,
 } from './model';
 import { Bar } from './Live';
 import { clientName, evidence, label, progress, reachable, status, wayBack } from './sessions';
@@ -17,9 +18,12 @@ export function Modal({
   children: ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
   useLayoutEffect(() => {
     const el = ref.current!;
     el.showModal();
+    // Otherwise it begins at the button that closes it.
+    heading.current!.focus();
     return () => el.close();
   }, []);
   return (
@@ -33,7 +37,7 @@ export function Modal({
     >
       <div className="dialogBody">
         <div className="between dialogTitle">
-          <h2 id="detail-title">{title}</h2>
+          <h2 id="detail-title" ref={heading} tabIndex={-1}>{title}</h2>
           <button aria-label="关闭" className="icon" onClick={close}>
             <Icon id="xmark" />
           </button>
@@ -136,7 +140,7 @@ export function Evidence({ e, close }: { e: Row; close: () => void }) {
 function Steps({ task }: { task: Task }) {
   const { steps } = task;
   return (
-    <div className="plan">
+    <div className="plan" data-state={task.state}>
       <div className="between"><b>步骤</b><small>{progress(task)!.words}</small></div>
       <Bar steps={steps} />
       {steps.some((step) => step.text) ? (
@@ -230,11 +234,11 @@ export function SessionDetails({ task, now, both, closed, reason, over, close, j
       {reason && <p role="status">没有跳转：{reason}</p>}
       {task.id && (
         <div className="tools">
-          {reachable(task) && <button onClick={jump}>{wayBack(task)}</button>}
+          <button className="back" onClick={() => events(task.id!)}>查看用量事件</button>
           {both && (
             <button autoFocus={handing === false} onClick={() => setHanding(true)} {...pass(task, closed)} />
           )}
-          <button onClick={() => events(task.id!)}>查看用量事件</button>
+          {reachable(task) && <button className="primary" onClick={jump}>{wayBack(task)}</button>}
         </div>
       )}
     </Modal>
@@ -267,7 +271,7 @@ export function Events({
       <div className="tabs" role="group" aria-label="事件状态">
         {(Object.keys(statuses) as (keyof typeof statuses)[]).map((k) => (
           <button key={k} onClick={() => change(k)} aria-pressed={k === status}>
-            {statuses[k]} {counts[k]}
+            {statuses[k]} {num(counts[k])}
           </button>
         ))}
       </div>
@@ -277,19 +281,17 @@ export function Events({
         <>
           <div className="eventRow tableHead">
             <span>本地时间</span>
-            <span>会话 / 项目</span>
+            <span>项目 / 会话</span>
             <span>模型 / 思考强度</span>
             <span>状态</span>
             <span>计入用量</span>
           </div>
           {r.events.map((e) => (
             <button className="eventRow item" key={e.file + ':' + e.line} onClick={() => open(e)}>
-              <span>{e.timestamp?.slice(5, 16).replace('T', ' ') ?? '无日期'}</span>
+              <span>{e.timestamp?.slice(5, 16).replace('-', '/').replace('T', ' ') ?? '无日期'}</span>
               <span className="eventProject" title={e.session ?? ''}>
                 {both && <Mark tool={e.tool} />}
-                <span>{e.session ?? '未知'}
-                  <small>{both && toolNames[e.tool] + ' · '}{leaf(e.project)}</small>
-                </span>
+                <span>{leaf(e.project)}<small>{e.session ?? '未知'}</small></span>
               </span>
               <span title={e.model ?? '未知'}>
                 {e.model ?? '未知'}
@@ -324,15 +326,16 @@ export function Files({
             全部
           </button>
           <button aria-pressed={status === 'duplicate'} onClick={() => change('duplicate')}>
-            完整副本 {r.duplicates}
+            完整副本 {num(r.duplicates)}
           </button>
         </div>
       </div>
       {r.sources.map((s) => (
         <div className="file" key={s.file}>
           <Icon id="doc-text" />
-          <div>
-            {path(s.file)}
+          <div title={path(s.file)}>
+            {leaf(s.file)}
+            <small>{parent(s.file)}</small>
             {s.duplicate_of && <small>已排除完整副本 · 与 {path(s.duplicate_of)} 内容相同</small>}
             {s.shared_with && (
               <small>
@@ -340,7 +343,7 @@ export function Files({
               </small>
             )}
           </div>
-          <small>{num(s.bytes)} B</small>
+          <small title={num(s.bytes) + ' 字节'}>{size(s.bytes)}</small>
         </div>
       ))}
       {!r.sources.length && (

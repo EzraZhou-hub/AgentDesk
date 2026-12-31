@@ -10,7 +10,10 @@ mod startup;
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::Duration,
 };
 use tauri::{
@@ -18,6 +21,46 @@ use tauri::{
     menu::MenuBuilder,
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
+
+/// The main window waits for its page, so that nobody sees it empty.
+struct Opening {
+    /// Nobody asked for the window, so it stays in the tray.
+    background: bool,
+    /// Tests stay out of sight, and ask for the animation with a file in here.
+    test_dir: Option<PathBuf>,
+    /// The page has answered, or taken too long.
+    done: AtomicBool,
+}
+
+impl Opening {
+    /// Whether this was the moment to show the window.
+    fn show(&self, window: &tauri::WebviewWindow) -> bool {
+        if self.done.swap(true, Relaxed) || self.background || self.test_dir.is_some() {
+            return false;
+        }
+        let shown = window.show().is_ok();
+        let _ = window.set_focus();
+        shown
+    }
+}
+
+/// The page is ready to be seen. Tells it whether to play the animation.
+#[tauri::command]
+fn opening(window: tauri::WebviewWindow, opening: tauri::State<'_, Opening>, dark: bool) -> bool {
+    use tauri::window::Color;
+
+    // What shows until the first picture is there has the color of the page.
+    let _ = window.set_background_color(Some(if dark {
+        Color(0, 0, 0, 255)
+    } else {
+        Color(242, 242, 247, 255)
+    }));
+    let shown = opening.show(&window);
+    match &opening.test_dir {
+        Some(dir) => dir.join("opening").exists(),
+        None => shown,
+    }
+}
 
 fn restore(app: &tauri::AppHandle) {
     // Tests stay out of sight.
@@ -239,10 +282,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             test_dir: test.then(|| data.clone()),
             data_dir: custom.then(|| data.clone()),
         })
+        .manage(Opening {
+            background,
+            test_dir: test.then(|| data.clone()),
+            done: AtomicBool::new(false),
+        })
         .manage(island::Island::load(&data))
         .manage(notify.clone())
         .manage(app::Desk::new(data, skip_scan || smoke, notify)?)
         .invoke_handler(tauri::generate_handler![
+            opening,
             app::dashboard,
             app::live,
             app::week,
@@ -272,7 +321,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .data_directory(profile)
             .inner_size(1280., 860.)
             .min_inner_size(770., 600.)
-            .visible(!test && !background);
+            .visible(false);
             if smoke || ui_test {
                 let handle = application.handle().clone();
                 std::thread::spawn(move || {
@@ -293,6 +342,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     });
             }
             let window = builder.build()?;
+            let late = window.clone();
+            std::thread::spawn(move || {
+                // Better an empty window than none.
+                std::thread::sleep(Duration::from_secs(5));
+                late.state::<Opening>().show(&late);
+            });
             notify::start(application.handle());
             // User interface tests get the island too, but nothing shows it.
             if !smoke {

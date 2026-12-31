@@ -33,6 +33,7 @@ several = "--sessions" in sys.argv
 both = "--claude" in sys.argv
 progress = "--tasks" in sys.argv
 older = "--older" in sys.argv
+start = "--start" in sys.argv
 # Two halves of one check, for running them side by side.
 reminders = "--island" in sys.argv or "--notices" in sys.argv
 # Never point automated UI tests at the developer's own logs.
@@ -53,6 +54,17 @@ def write_session():
     (sessions / "synthetic.jsonl").write_text(
         fixture.replace("2026-12-15T10:", f"{date.today()}T00:"), encoding="utf8"
     )
+
+def write_long(name, seconds):
+    """A session of 700 tokens that takes about that long to read, once."""
+    # The live page reads all of today's logs, but leaves older ones alone.
+    day = date.today() - timedelta(days=1)
+    sessions.mkdir(parents=True, exist_ok=True)
+    fixture = (root / "fixtures/minimal/a.jsonl").read_text(encoding="utf8").rstrip("\n") + "\n"
+    fixture = fixture.replace("2026-12-15T10:", f"{day}T00:").replace('"A"', f'"{name}"')
+    row = json.dumps({"type": "response_item", "payload": {"type": "message", "content": [0] * 1000}})
+    last = json.dumps({"timestamp": f"{day}T00:03:00+08:00", "type": "response_item", "payload": {}})
+    (sessions / f"{name}.jsonl").write_text(fixture + (row + "\n") * 12000 * seconds + last + "\n", encoding="utf8")
 
 class Codex:
     """Writes a log the way Codex does: row by row through one open handle."""
@@ -253,7 +265,9 @@ def write_older():
         return datetime.fromisoformat(stamp).timestamp()
     return comet, *map(ended, (comet.path, atlas.file.name, nova.path))
 
-if auto or quota or several or both or progress or older or reminders:
+if start:
+    write_long("first", 1)
+elif auto or quota or several or both or progress or older or reminders:
     write_session()
 else:
     write_week()
@@ -373,9 +387,12 @@ try:
                     if audit:
                         print(page.evaluate(Path(audit).read_text(encoding="utf8"))["summary"])
                     picture(f"{name}-{theme}-{width}", pause=0)
+        # The field behind a row that the mouse is on reaches past the text on purpose, and does not count.
+        fitting = """el=>{el.style.setProperty("--bleed","0px");const fits=el.scrollWidth<=el.clientWidth;
+            el.style.removeProperty("--bleed");return fits}"""
         def fits(sel):
             def check(width):
-                assert page.locator(sel).evaluate("el=>el.scrollWidth<=el.clientWidth"), (sel, width)
+                assert page.locator(sel).evaluate(fitting), (sel, width)
             return check
         def when(t, brief=False):
             """A time the way the app writes it. The island has no room for a date."""
@@ -915,7 +932,7 @@ try:
             def shows(session, text):
                 row(session).filter(has_text=re.compile(text)).wait_for(state="attached", timeout=10000)
             app = lambda tool: page.locator(f'.app[data-tool="{tool}"]')
-            wide = lambda sel: page.locator(sel).evaluate_all("els=>els.every(el=>el.scrollWidth<=el.clientWidth)")
+            wide = lambda sel: all(el.evaluate(fitting) for el in page.locator(sel).all())
             def dot(part):
                 """The color of a model, and the tool that it stands for: orange for Claude, blue for Codex."""
                 color = part.locator("i").first.evaluate("el=>getComputedStyle(el).backgroundColor")
@@ -996,8 +1013,8 @@ try:
                 page.wait_for_timeout(11000)
             ends = int(time.time()) // 600 * 600 + 5 * 3600
             claude.answer(200)
-            shows(codex, f"Codex · {codex.opened} 开始.*正在调用 00:")
-            shows(claude, f"Claude Code · {claude.since} 开始.*正在调用 02:")
+            shows(codex, f"{codex.opened} 开始.*正在调用 00:")
+            shows(claude, f"{claude.since} 开始.*正在调用 02:")
             assert "思考强度 最高" in row(claude).inner_text()
             # Its app is behind from now on. That it is so by a few minutes is not worth a word on the page.
             remains("claude", ("5 小时", "100%", "", ""), ("7 天", "60%", "", ""))
@@ -1121,7 +1138,7 @@ try:
             assert "Synthetic title" not in page.locator("body").inner_text() + card.text_content()
             click('button[title="设置"]')
             page.locator(".preferences").get_by_label("显示会话名称").evaluate("el=>el.click()")
-            shows(claude, "Claude Code · Synthetic title")
+            shows(claude, "Synthetic title")
             page.keyboard.press("Escape")
 
             # The card of the island has room for five sessions and for both quotas, however old they are.
@@ -1198,15 +1215,15 @@ try:
                 page.wait_for_function("""want=>echarts.getInstanceByDom(document.querySelector(".trend .canvas")).getOption()
                     .series.flatMap(s=>s.data.filter(d=>d.label.show).map(d=>d.value)).join()===want""",
                     arg=",".join(map(str, values)), timeout=5000)
-            marked(380, 740)
-            # In a month the days are so close that a second number would cover the lines.
+            # Each line has its number at its highest day.
+            marked(985, 740)
             period = lambda n: page.locator(".controls .fd-segmented input").nth(n).evaluate("el=>el.click()")
             period(2)
             trend.locator(".hit button").nth(29).wait_for(state="attached")
-            marked(740)
+            marked(985, 740)
             period(1)
             trend.locator(".hit button").nth(7).wait_for(state="detached")
-            marked(380, 740)
+            marked(985, 740)
             said = trend.locator(".hit button").last.get_attribute("aria-label")
             assert said.startswith(f"{date.today()} 用量 1,120，Claude Code 380，Codex 740，输入 "), said
             kind("last")
@@ -1267,8 +1284,9 @@ try:
             picture("claude-evidence")
             page.keyboard.press("Escape")
             tool("全部")
-            page.locator(".eventRow.item", has_text="Codex · Live").first.evaluate("el=>el.click()")
-            assert page.locator(".eventRow.item", has_text="Claude Code · Live").count()
+            of = lambda tool: page.locator(".eventRow.item", has=page.locator(f'.mark[data-tool="{tool}"]'), has_text="Live")
+            of("codex").first.evaluate("el=>el.click()")
+            assert of("claude").count()
             assert "基线" in dialog.inner_text() and "Codex" in dialog.inner_text()
             page.keyboard.press("Escape")
 
@@ -1655,7 +1673,7 @@ try:
             began = comet_ended - 90 * 60
             began = clock(began) if day(began) == day(comet_ended) else when(began)
             assert re.fullmatch(
-                rf"Comet {began} 开始 · 停在第 2/3 步 · .*Comet {clock(comet_ended)} 额度已用完 交给 Codex", comet), comet
+                rf"Comet {began} 开始 · 停在第 2/3 步 · .*work {clock(comet_ended)} 额度已用完 交给 Codex", comet), comet
             assert re.search(rf"^Atlas .*{clock(atlas_ended)} 本轮结束 交给 Claude$", said(row("Atlas"))), said(row("Atlas"))
             assert "Synthetic title" not in said(listed) and "secret-5967" not in page.content()
             looks(fits(".sessionPanel"), "older")
@@ -2133,6 +2151,147 @@ try:
             for log in logs:
                 log.unlink()
             print("rollback-ok")
+        def check_opening(grow):
+            """The robot covers the loading, then becomes the logo of the side bar."""
+            page.add_init_script("""(() => {
+              const seen = window.__opening = [];
+              const see = (s) => { const el = document.querySelector(s); return el && +getComputedStyle(el).opacity; };
+              const look = () => {
+                const robot = document.querySelector('.robot'), logo = document.querySelector('.brand img');
+                if (logo) {
+                  const [a, b] = [robot ?? logo, logo].map((el) => el.getBoundingClientRect());
+                  seen.push({ at: performance.now(), robot: robot ? see('.robot') : null, x: robot?.getBoundingClientRect().x, page: see('.layout'), logo: see('.brand img'),
+                    cards: document.querySelectorAll('.live .app').length,
+                    off: Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y), Math.abs(a.width - b.width)) });
+                }
+                requestAnimationFrame(look);
+              };
+              look();
+            })()""")
+            def play(cards=True, theme=None):
+                page.reload()
+                page.locator(".robot").wait_for(state="attached")
+                if theme:
+                    assert page.get_attribute("html", "data-fd-theme") == theme
+                page.locator(".robot").wait_for(state="detached", timeout=8000)
+                wait(".layout")
+                page.wait_for_timeout(100)
+                seen = page.evaluate("window.__opening")
+                robot = [s for s in seen if s["robot"] is not None]
+                last, after = robot[-1], [s for s in seen if s["at"] > robot[-1]["at"]]
+                # Nothing of the page shows before it is complete, and nothing blinks once it does.
+                first = next(s for s in robot if s["page"])
+                assert first["cards"] or not cards, first
+                assert len({s["x"] for s in robot if s["at"] < first["at"] - 100}) == 1, "it was pushed aside"
+                assert all(s["logo"] == 0 or s["robot"] < 1 for s in robot), "two robots at once"
+                assert after and all(s["page"] == 1 and s["logo"] == 1 for s in after), after[:3]
+                assert not page.evaluate("document.getAnimations().filter((a) => a.effect.target.closest('.layout') && a.playState !== 'finished'"
+                                         " && !(a instanceof CSSAnimation || a instanceof CSSTransition)).length")
+                return first["at"] - robot[0]["at"], last
+            # Tests start without it. This file asks for it.
+            assert not page.evaluate("document.querySelector('.robot')")
+            (data / "opening").touch()
+            for theme in ("dark", "light"):
+                page.evaluate(f"localStorage.theme = '{theme}'")
+                for width in (1280, 770):
+                    page.set_viewport_size({"width": width, "height": 700})
+                    waited, last = play(theme=theme)
+                    assert waited < 2000, waited
+                    assert last["off"] < 2, ("it missed the logo", width, last)
+            # A long scan does not hold it back for longer than this.
+            grow(6)
+            waited, _ = play()
+            assert 2400 < waited < 3200 and page.locator('[aria-label="刷新"][aria-busy="true"], .live .app').count(), waited
+            settle = page.locator('[aria-label="刷新"][aria-busy="false"]')
+            click('nav [title="用量概览"]')
+            settle.wait_for(state="attached", timeout=30000)
+            # Without motion it only fades.
+            page.emulate_media(reduced_motion="reduce")
+            _, last = play()
+            assert last["off"] > 100, last
+            page.emulate_media(reduced_motion=None)
+            (data / "opening").unlink()
+        def check_start():
+            """The last result comes first, and whoever looks at it keeps their place."""
+            total = 700
+            scanning = page.locator(".banner", has_text="正在扫描 Codex 的日志")
+            busy = page.locator('[aria-label="刷新"][aria-busy="true"]')
+            idle = page.locator('[aria-label="刷新"][aria-busy="false"]')
+            def settles():
+                page.locator(f'[data-total="{total}"]').first.wait_for(state="attached", timeout=30000)
+                idle.wait_for(state="attached", timeout=30000)
+            def grow(seconds):
+                """One more session."""
+                nonlocal total
+                write_long(f"more-{total}", seconds)
+                total += 700
+                return total - 700
+
+            click('nav [title="用量概览"]')
+            settles()
+            click('nav [title="数据源"]')
+            click(".source .danger")
+            click("dialog .danger")
+            click('nav [title="用量概览"]')
+            wait('[data-total="0"]')
+            # Nothing is known, so there is only the progress.
+            page.reload()
+            scanning.wait_for(state="attached")
+            click('nav [title="用量概览"]')
+            assert not page.locator("[data-total]:not([data-total='0'])").count()
+            settles()
+            before = page.locator(".notice small").inner_text()
+
+            old = grow(4)
+            page.reload()
+            click('nav [title="用量概览"]')
+            wait(f'[data-total="{old}"]')
+            assert busy.count() and not page.locator(".banner").count(), "it was not quiet"
+            assert page.locator(".notice small").inner_text() == before
+            # What is chosen by now is still chosen later.
+            click(".fd-segmented label:last-child input")
+            page.locator(".hit button").nth(29).wait_for(state="attached")
+            click(".ranking .item")
+            wait(".chips button")
+            chosen = page.locator(".chips").inner_text()
+            scanning.wait_for(state="attached")
+            assert page.locator(f'[data-total="{old}"]').count() and busy.count()
+            picture("start")
+            settles()
+            assert page.locator(".hit button").count() == 30
+            assert page.locator(".chips").inner_text() == chosen
+            assert not page.locator(".banner").count()
+
+            # A scan that is stopped leaves the last result.
+            old = grow(3)
+            page.reload()
+            page.locator(".banner button", has_text="取消扫描").wait_for(state="attached")
+            click(".banner button")
+            wait('[role="alert"]')
+            assert "没有更新成功，显示的是上次的结果。" in page.locator('[role="alert"]').inner_text()
+            overview(old)
+            click('[aria-label="刷新"]')
+            settles()
+            assert not page.locator('[role="alert"]').count()
+
+            # A start with nothing left from before never says that there are no logs.
+            page.evaluate("localStorage.codexAutoStart = 'off'")
+            page.reload()
+            wait(".live .empty")
+            page.wait_for_timeout(1500)
+            page.evaluate("localStorage.codexAutoStart = 'on'")
+            page.add_init_script("setInterval(()=>{if(document.querySelector('.live .empty'))window.__empty=true},10)")
+            page.reload()
+            wait(".live .app")
+            assert not page.evaluate("window.__empty"), "it said that there are no logs"
+            check_opening(grow)
+            assert not errors, errors
+            print("start-ok")
+        if start:
+            check_start()
+            page.evaluate("document.title='agentdesk-smoke-ok'")
+            process.wait(8)
+            sys.exit()
         if several:
             wait(".sub")
             check_sessions()
@@ -2239,8 +2398,7 @@ try:
                     if "--screenshots" in sys.argv:
                         (shots/f"{theme}-{width}.json").write_text(json.dumps(result, ensure_ascii=False), encoding="utf8")
                 if width in (780,1280) or "--screenshots" in sys.argv:
-                    assert page.locator(".choose svg").is_visible()
-                    assert page.locator(".spark").count()==4
+                    assert page.locator(".spark").count()==1
                     page.screenshot(path=shots/f"{theme}-{width}.png",timeout=5000)
         resize(1280, 900)
         click(".sideBottom button")
@@ -2299,7 +2457,7 @@ try:
         wait(".file small")
         if "--screenshots" in sys.argv:
             page.screenshot(path=shots/"source.png")
-        assert "完整副本" in page.locator(".file small").first.inner_text()
+        assert "完整副本" in page.locator(".file").first.inner_text()
         overview(1088049)
         wait(".fd-segmented")
         click(".fd-segmented input")

@@ -4,7 +4,7 @@ import { Icon, Mark, Spark, scaleLabel } from './Charts';
 import { pass } from './handover';
 import {
   type Counts, type LiveView, type Quota, type Step, type Task, type Tool, type Totals, type Week,
-  effortLabel, leaf, num, path, shortNames, toolNames, tools,
+  effortLabel, leaf, num, parent, path, shortNames, toolNames, tools,
 } from './model';
 import { asOf, dayOf, details, historical, level, moment, origins, percentLeft, quotaOf, windowName } from './quota';
 import { doing, ending, gone, keyOf, label, outcome, progress, status, waits } from './sessions';
@@ -47,14 +47,18 @@ export function useLive() {
     let active = true;
     let timer = 0;
     async function look() {
+      let next = 1000;
       try {
         const view = await invoke<LiveView | null>('live');
-        if (active) setLive(({ colors }) => ({ view, colors: assign(colors, view), error: '' }));
+        // Logs that were just connected should not have to wait for the next second.
+        if (!view) next = 200;
+        if (active) setLive((old) => !view && old.view === null && !old.error ? old
+          : { view, colors: assign(old.colors, view), error: '' });
       } catch (e) {
         if (active) setLive((old) => ({ ...old, error: String(e) }));
       }
       // On the second, so that a running clock never skips one.
-      if (active) timer = window.setTimeout(look, 1000 - (Date.now() % 1000));
+      if (active) timer = window.setTimeout(look, next - (Date.now() % next));
     }
     void look();
     return () => {
@@ -118,7 +122,7 @@ function AppCard({ view, tool, minutes, peak }: {
         {([['今日', today], ['近 5 分钟', recent]] as const).map(([title, { total, input, output }]) => (
           <div key={title}>
             <span>{title}</span>
-            <strong className={num(total).length > 10 ? 'longValue' : undefined}>{num(total)}</strong>
+            <strong>{num(total)}</strong>
             <small><span>输入 {num(input)}</span> <span>输出 {num(output)}</span></small>
           </div>
         ))}
@@ -276,7 +280,7 @@ function Older({ view, open }: { view: LiveView; open: Open }) {
                     {several(view) ? <Mark tool={task.tool} /> : <Icon id="folder-fill" />}
                     <b>{leaf(task.project)}</b>
                     <small>
-                      {[label(task, task.since), task.state !== 'finished' && progress(task)?.words, path(task.project ?? '')]
+                      {[label(task, task.since), task.state !== 'finished' && progress(task)?.words, parent(task.project ?? '')]
                         .filter(Boolean).join(' · ')}
                     </small>
                     <time>{moment(task.since, task.since)}</time>
@@ -293,6 +297,9 @@ function Older({ view, open }: { view: LiveView; open: Open }) {
     </>
   );
 }
+
+/** From here on a session may soon have to shorten what it knows. */
+const NEARLY_FULL = 0.8;
 
 function Sessions({ view, paint, open }: { view: LiveView; paint: Paint; open: Open }) {
   const [filter, setFilter] = useState<'all' | 'waiting' | 'running'>('all');
@@ -333,7 +340,7 @@ function Sessions({ view, paint, open }: { view: LiveView; paint: Paint; open: O
         <table className="sessions" aria-label="会话用量">
           <thead>
             <tr>
-              <th scope="col">模型</th>
+              <th scope="col">会话 / 模型</th>
               <th scope="col">本轮用量</th>
               <th scope="col">最近一次</th>
               <th scope="col" title="最近一次调用占模型上下文窗口的比例">上下文</th>
@@ -347,8 +354,7 @@ function Sessions({ view, paint, open }: { view: LiveView; paint: Paint; open: O
                     {several(view) ? <Mark tool={task.tool} /> : <Icon id="folder-fill" />}
                     <b>{leaf(task.project)}</b>
                     <small>
-                      {[several(view) && toolNames[task.tool], label(task, view.now), path(task.project ?? '')]
-                        .filter(Boolean).join(' · ')}
+                      {[label(task, view.now), parent(task.project ?? '')].filter(Boolean).join(' · ')}
                     </small>
                     <span className="state">{status(task, view.now)}</span>
                     <Icon id="chevron-right" />
@@ -373,7 +379,7 @@ function Sessions({ view, paint, open }: { view: LiveView; paint: Paint; open: O
                   <td>{num(m.last && tokens(m.last))}</td>
                   <td>
                     {m.context == null ? '—' : (
-                      <div className="share">
+                      <div className="share" data-full={m.context >= NEARLY_FULL || undefined}>
                         <span><i style={{ width: Math.min(100, 100 * m.context) + '%' }} /></span>
                         <span>{Math.round(100 * m.context)}%</span>
                       </div>
@@ -492,7 +498,7 @@ function Calls({ view, paint }: { view: LiveView; paint: Paint }) {
       <table className="calls">
         <thead>
           <tr>
-            {['时间', '工作空间', '模型', '输入', '缓存输入', '输出'].map((t) => <th scope="col" key={t}>{t}</th>)}
+            {['时间', '项目', '模型', '输入', '缓存输入', '输出'].map((t) => <th scope="col" key={t}>{t}</th>)}
           </tr>
         </thead>
         <tbody>
@@ -512,9 +518,10 @@ function Calls({ view, paint }: { view: LiveView; paint: Paint }) {
   );
 }
 
-export function LivePage({ live: { view, colors, error }, busy, connect, open }: {
+export function LivePage({ live: { view, colors, error }, empty, connect, open }: {
   live: Live;
-  busy: boolean;
+  /** No logs are connected, and none are being looked for. */
+  empty: boolean;
   connect: (action: 'auto' | 'choose') => void;
   open: Open;
 }) {
@@ -542,7 +549,7 @@ export function LivePage({ live: { view, colors, error }, busy, connect, open }:
           </footer>
         </>
       )}
-      {view === null && !busy && (
+      {view === null && empty && (
         <section className="card empty">
           <img src="/agentdesk.png" width="88" height="88" alt="" />
           <h2>尚未加载日志</h2>

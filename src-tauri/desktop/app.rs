@@ -18,6 +18,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    thread::Thread,
     time::Duration,
 };
 use tauri::{AppHandle, Manager, State, ipc::Channel};
@@ -75,6 +76,8 @@ pub struct Desk {
     week: Mutex<Vec<Watched>>,
     /// What they said when they were asked last.
     known: Mutex<Vec<Task>>,
+    /// Looks at the logs once a second, or as soon as it is woken.
+    monitor: Option<Thread>,
 }
 impl Desk {
     /// A hidden island may have its WebView timers throttled. Wake it directly
@@ -123,7 +126,7 @@ impl Desk {
     }
 
     pub fn new(data: PathBuf, skip_scan: bool, notify: Arc<Notify>) -> io::Result<Self> {
-        let desk = Self {
+        let mut desk = Self {
             data,
             skip_scan,
             sources: Arc::default(),
@@ -131,21 +134,25 @@ impl Desk {
             latest: Arc::default(),
             week: Mutex::default(),
             known: Mutex::default(),
+            monitor: None,
         };
         // WebView timers can be suspended while the main window is hidden.
         let connected = Arc::downgrade(&desk.sources);
         let latest = desk.latest.clone();
-        std::thread::Builder::new()
+        let monitor = std::thread::Builder::new()
             .name("live".into())
             .spawn(move || {
                 let mut watched = Vec::new();
                 let mut away = Watch::default();
+                let mut seen = Sources::new();
                 while let Some(connected) = connected.upgrade() {
                     let sources = connected.lock().unwrap().clone();
                     let roots = roots(&sources);
                     let open = |root: &Root| open(&sources, root, sources::plan_files);
                     let now = Local::now();
                     away.look(notify.input(now), notify.away());
+                    learn(&mut watched, &seen, &sources);
+                    seen.clone_from(&sources);
                     let look = watch(&mut watched, &roots, open, notify.names(), &away, now);
                     drop(sources);
                     let result = match look {
@@ -161,9 +168,10 @@ impl Desk {
                         roots,
                         result: Some(result),
                     };
-                    std::thread::sleep(Duration::from_secs(1));
+                    std::thread::park_timeout(Duration::from_secs(1));
                 }
             })?;
+        desk.monitor = Some(monitor.thread().clone());
         Ok(desk)
     }
 }
@@ -259,6 +267,20 @@ fn open(
     let known = sources.iter().find(|s| s.tool == *tool);
     let answers = known.map(|s| s.ledger.answers()).unwrap_or_default();
     Ok(monitor.with_plan(Plan::new(places, answers)))
+}
+
+/// Tell those that are watched already what a newer scan has found.
+fn learn(watched: &mut [Watched], old: &Sources, new: &Sources) {
+    let newer = new
+        .iter()
+        .filter(|s| !old.iter().any(|o| Arc::ptr_eq(o, s)));
+    // Only the quota of Claude goes by the ledger.
+    for source in newer.filter(|s| s.tool == Tool::Claude) {
+        let root = (source.tool, source.root.clone());
+        for w in watched.iter_mut().filter(|w| w.follows(&root)) {
+            w.monitor.learn(source.ledger.answers());
+        }
+    }
 }
 
 /// Keep up with the connected folders. Returns the tools whose logs cannot be
@@ -420,12 +442,13 @@ pub async fn update_source(
             return Err("正在处理上一次操作".into());
         }
         let mut connected = state.sources.lock().unwrap();
-        if action == "startup" {
+        // The two steps of a start: what the last scan found, then a new scan.
+        if action == "recall" {
             // A WebView reload can keep the previous Rust state alive.
             connected.clear();
-            if state.skip_scan {
-                return Ok((false, None));
-            }
+        }
+        if state.skip_scan && matches!(action.as_str(), "recall" | "startup") {
+            return Ok((false, None));
         }
         *task = Some(cancel.clone());
         connected.clone()
@@ -443,6 +466,8 @@ pub async fn update_source(
     let changed = next.is_some();
     if let Some(next) = next {
         *state.sources.lock().unwrap() = next;
+        // Whoever has just connected them waits for the first look.
+        state.monitor.iter().for_each(Thread::unpark);
     }
     Ok((changed, problem))
 }
@@ -585,6 +610,52 @@ mod tests {
         };
         assert_eq!(resets(&known), Some(at(15, 1, 40)));
         assert_eq!(resets(&Sources::new()), None);
+    }
+
+    #[test]
+    fn answers_from_a_later_scan_reach_the_monitor() {
+        use chrono::TimeZone;
+        let base = tempfile::tempdir().unwrap();
+        let at = |day, hour, minute| {
+            let time = Local.with_ymd_and_hms(2026, 12, day, hour, minute, 0);
+            time.unwrap()
+        };
+        let dir = base.path().join("projects");
+        std::fs::create_dir(&dir).unwrap();
+        let answer = |name: &str, time: DateTime<Local>| {
+            let usage = json!({"input_tokens": 40, "output_tokens": 0});
+            let message = json!({"id": name, "model": "m", "content": [], "usage": usage});
+            let row = json!({"type": "assistant", "sessionId": name,
+                "timestamp": time.to_rfc3339(), "message": message});
+            std::fs::write(dir.join(format!("{name}.jsonl")), format!("{row}\n")).unwrap();
+        };
+        let file = base.path().join("usage.json");
+        used(&file, at(15, 0, 20), 82);
+        answer("a", at(14, 10, 0));
+        let old = vec![source(Tool::Claude, &dir, false)];
+        // Written after the last scan, and too old for the monitor by now.
+        answer("b", at(14, 20, 43));
+        let new = vec![source(Tool::Claude, &dir, false)];
+
+        let roots = [(Tool::Claude, dir.clone())];
+        let now = at(15, 0, 30);
+        let mut watched = Vec::new();
+        let look = |watched: &mut Vec<Watched>, sources: &Sources| {
+            let open = |root: &Root| {
+                let file = file.clone();
+                open(sources, root, move || vec![file.clone()])
+            };
+            let look = watch(watched, &roots, open, false, &Watch::default(), now);
+            let (shot, news) = look.unwrap().unwrap();
+            assert!(news.alerts.is_empty());
+            shot.view.quotas[0].windows[0].resets
+        };
+        assert_eq!(look(&mut watched, &old), None);
+        learn(&mut watched, &old, &old);
+        assert_eq!(look(&mut watched, &old), None);
+        learn(&mut watched, &old, &new);
+        assert_eq!(look(&mut watched, &new), Some(at(15, 1, 40)));
+        assert_eq!(look(&mut Vec::new(), &new), Some(at(15, 1, 40)));
     }
 
     #[test]

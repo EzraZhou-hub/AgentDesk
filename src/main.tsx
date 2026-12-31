@@ -9,6 +9,8 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import { Icon, Mark, Models, Spark, Trend } from './Charts';
 import { Events, Evidence, Files, Modal, SessionDetails } from './Details';
 import { LivePage, several, useLive } from './Live';
+import { loaded, open } from './opening';
+import { moment } from './quota';
 import { keyOf } from './sessions';
 import { Settings, type Theme } from './Settings';
 import { Sources } from './Sources';
@@ -25,6 +27,7 @@ import {
   type Totals,
   date,
   dates,
+  dayName,
   inOrder,
   labels,
   leaf,
@@ -38,10 +41,10 @@ import {
 
 const names = { live: '实时监测', overview: '用量概览', events: '事件明细', files: '数据源' };
 const metrics = [
-  ['total', '总用量', 'chart-bar'],
-  ['input', '输入', 'arrow-down-right'],
-  ['output', '输出', 'arrow-up-right'],
-  ['cached_input', '缓存输入', 'archive'],
+  ['total', '总用量'],
+  ['input', '输入'],
+  ['output', '输出'],
+  ['cached_input', '缓存输入'],
 ] as const;
 const groups = { project: 'projects', model: 'models', session: 'sessions', tool: 'tools' } as const;
 type Grouping = keyof typeof groups;
@@ -50,6 +53,7 @@ const icons = { project: 'folder-fill', model: 'sparkles', session: 'doc-text', 
 /** Whether the sources changed, and what went wrong with one of them. */
 type Update = [changed: boolean, problem: string | null];
 
+/** The total first, and then what it is made of. */
 function Summary({ data, days, open }: { data: Result; days: string[]; open: () => void }) {
   const usage = data.report.confirmed;
   const byDay = new Map(data.trend.map((d) => [d.day, d.usage]));
@@ -62,26 +66,19 @@ function Summary({ data, days, open }: { data: Result; days: string[]; open: () 
     cached_input: '占输入 ' + percent(usage.cached_input, usage.input),
   };
   return (
-    <div className="metrics card">
-      {metrics.map(([key, title, icon]) => (
+    <div className="metrics">
+      {metrics.map(([key, title]) => (
         <button
           className={'metric ' + key}
           key={key}
           onClick={open}
           title={title + ' · ' + num(usage[key]) + ' Tokens，查看已纳入事件'}
         >
-          <span><Icon id={icon} />{key === 'total' ? 'Token 总用量' : title}</span>
-          <strong data-total={key === 'total' ? usage.total : undefined}
-            className={num(usage[key]).length > 10 ? 'longValue' : undefined}>
-            {num(usage[key])}
-          </strong>
-          <span className="metricFoot">
-            <small>{details[key]}</small>
-            <Spark points={days.map((day) => {
-              const entry = byDay.get(day);
-              return entry ? entry[key] : 0;
-            })} />
-          </span>
+          <span>{key === 'total' ? 'Token 总用量' : title}</span>
+          <strong data-total={key === 'total' ? usage.total : undefined}>{num(usage[key])}</strong>
+          <small>{details[key]}</small>
+          {/* The others follow the same curve, because nearly all of the total is input. */}
+          {key === 'total' && <Spark points={days.map((day) => byDay.get(day)?.total ?? 0)} />}
         </button>
       ))}
     </div>
@@ -96,7 +93,7 @@ function Split({ report, look }: { report: Report; look: (tool: Tool) => void })
     return { tool, total, input, output, share: (100 * total) / report.confirmed.total };
   });
   return (
-    <section className="card split" aria-label="两个应用各自的用量">
+    <section className="split" aria-label="两个应用各自的用量">
       <div className="splitBar" aria-hidden="true">
         {parts.map(({ tool, share }) => (
           <i key={tool} style={{ width: share + '%', background: `var(--${tool}-0)` }} />
@@ -120,10 +117,12 @@ function Split({ report, look }: { report: Report; look: (tool: Tool) => void })
 const titleOf = (dimension: Grouping, name: string | null) =>
   dimension === 'tool' ? toolNames[name as Tool] : name ?? '未知';
 
-function Ranking({ report, both, pick }: {
+function Ranking({ report, both, tool, pick }: {
   report: Report;
   /** Whether there are two tools to compare. */
   both: boolean;
+  /** The only one that is shown. Its bars have its color. */
+  tool?: Tool;
   pick: (k: Grouping, n: string | null) => void;
 }) {
   const [chosen, setDimension] = useState<Grouping>('project');
@@ -189,6 +188,7 @@ function Ranking({ report, both, pick }: {
       {items.slice(0, limit).map((g, i) => {
         const rate = (100 * g.usage.total) / report.confirmed.total;
         const title = titleOf(dimension, g.name);
+        const of = dimension === 'tool' ? g.name as Tool : tool;
         return (
           <button
             className="rankRow item"
@@ -206,7 +206,7 @@ function Ranking({ report, both, pick }: {
             </span>
             <span className="share">
               <span>
-                <i style={{ width: rate + '%' }} />
+                <i style={{ width: rate + '%', background: of && `var(--${of}-0)` }} />
               </span>
               <span>{rate.toFixed(1)}%</span>
             </span>
@@ -224,7 +224,7 @@ function Ranking({ report, both, pick }: {
         </p>
       )}
       {items.length > limit && (
-        <button className="link" onClick={() => setLimit(limit + 25)}>
+        <button className="link more" onClick={() => setLimit(limit + 25)}>
           显示更多 · 还有 {items.length - limit} 项
         </button>
       )}
@@ -258,6 +258,8 @@ function App() {
   const [data, setData] = useState<Result>();
   const [error, setError] = useState('');
   const [pending, setPending] = useState('');
+  /** The last result is up, and the scan has not taken long yet. */
+  const [brief, setBrief] = useState(false);
   const [autoStart, setAutoStart] = useState(() => localStorage.codexAutoStart !== 'off');
   const [progress, setProgress] = useState<[tool: Tool, done: number, all: number]>();
   const [event, setEvent] = useState<Row>();
@@ -292,6 +294,10 @@ function App() {
     }, Math.max(0, covered.current.at + 15000 - Date.now()));
     return () => clearTimeout(timer);
   }, [section, busy, turns]);
+  const settled = !!data && !busy && (live.view !== undefined || !!live.error || !sources.length);
+  useEffect(() => {
+    if (settled) loaded();
+  }, [settled]);
   useLayoutEffect(() => {
     document.documentElement.dataset.fdTheme = dark ? 'dark' : 'light';
     localStorage.theme = theme;
@@ -397,10 +403,21 @@ function App() {
     const channel = new Channel<NonNullable<typeof progress>>();
     channel.onmessage = setProgress;
     await quiet.current;
+    let recalled = false;
+    let timer: number | undefined;
     try {
+      if (action === 'startup') {
+        setBrief(true);
+        [recalled] = await invoke<Update>('update_source', { action: 'recall', progress: new Channel() });
+        if (recalled) {
+          reload();
+          timer = window.setTimeout(() => setBrief(false), 1000);
+        } else setBrief(false);
+      }
       const [changed, problem] = await invoke<Update>('update_source', { action, progress: channel });
       if (problem) setError(problem);
-      if (changed) {
+      // Whoever looks at the last result already keeps their place.
+      if (changed && !recalled) {
         if (automatic || ['reset', 'choose', 'clear'].includes(action)) {
           setRange(7);
           setEnd(date(new Date()));
@@ -413,16 +430,38 @@ function App() {
       }
     } catch (e) {
       const reason = String(e);
-      setError(action === 'startup'
+      setError(recalled ? `没有更新成功，显示的是上次的结果。${reason}` : action === 'startup'
         ? `未加载本机会话。可重新识别或手动选择目录。${reason}`
         : reason);
     } finally {
-      if (action === 'startup') setVersion(1);
+      if (action === 'startup') reload();
+      clearTimeout(timer);
+      setBrief(false);
       setPending('');
     }
   }
   const conditions = (Object.keys(filters) as (keyof Filters)[]).filter((k) => filters[k] !== undefined);
   const noSelection = conditions.length === 0;
+  /** What the numbers are based on. */
+  const notice = r && sources.length > 0 && (
+    <div className="notice">
+      <button onClick={() => nav('events', 'included')}>
+        <Icon id="checkmark-circle" />
+        已纳入 {num(r.included)} 条
+      </button>
+      <button data-some={r.review > 0 || undefined} onClick={() => nav('events', 'review')}>
+        <Icon id="clock" />
+        待核对 {num(r.review)} 条
+      </button>
+      <button onClick={() => nav('files', 'duplicate')}>
+        <Icon id="doc-text" />
+        完整副本 {num(r.duplicates)} 份
+      </button>
+      <small title={r.scanned_at.slice(0, 19).replace('T', ' ')}>
+        更新于 {moment(r.scanned_at, new Date().toISOString())}
+      </small>
+    </div>
+  );
   const refresh = (
     <button
       className="icon refresh"
@@ -474,15 +513,6 @@ function App() {
             )}
             <Icon id="chevron-right" />
           </button>
-          <button
-            disabled={busy || !r}
-            className="choose"
-            title="选择日志目录"
-            onClick={() => update('choose')}
-          >
-            <Icon id="plus" />
-            <span>选择日志目录</span>
-          </button>
         </section>
         <div className="sideBottom">
           <button title={dark ? '浅色模式' : '深色模式'} onClick={() => setTheme(dark ? 'light' : 'dark')}>
@@ -516,11 +546,10 @@ function App() {
                 ) : <span className="connection" data-connected={connected} title={source}>{source}</span>}
                 {ranged && (
                   <span>
-                    {days[0]}
-                    {range > 1 ? ' 至 ' + end : ''}
+                    {dayName(days[0], data.today)}
+                    {range > 1 && '至 ' + dayName(end, data.today)}
                   </span>
                 )}
-                <span>UTC{data.zone}</span>
               </div>
             )}
           </div>
@@ -569,7 +598,7 @@ function App() {
             )}
           </div>
         </header>
-        {busy && (
+        {busy && !brief && (
           <div className="banner" role="status">
             {progress
               ? progress[2]
@@ -628,35 +657,19 @@ function App() {
             </button>
           </div>
         )}
-        {section === 'live' && <LivePage live={live} busy={busy} connect={update} open={(task, over) => setSession({ task, over })} />}
+        {section === 'live' && <LivePage live={live} empty={!busy && !!data && !sources.length} connect={update} open={(task, over) => setSession({ task, over })} />}
         {section !== 'live' && data && r && (
           <>
             {section === 'overview' && (
               <>
-                {r.confirmed.total > 0 && (
-                  <Summary data={data} days={filters.day ? [filters.day] : days}
-                    open={() => nav('events', 'included')} />
-                )}
-                {r.confirmed.total > 0 && both && !tool && <Split report={r} look={look} />}
-                {sources.length > 0 && (
-                  <div className="notice">
-                    <button onClick={() => nav('events', 'included')}>
-                      <Icon id="checkmark-circle" />
-                      已纳入 {r.included} 条
-                    </button>
-                    <button onClick={() => nav('events', 'review')}>
-                      <Icon id="clock" />
-                      待核对 {r.review} 条
-                    </button>
-                    <button onClick={() => nav('files', 'duplicate')}>
-                      <Icon id="doc-text" />
-                      完整副本 {r.duplicates} 份
-                    </button>
-                    <small>更新于 {r.scanned_at.slice(0, 16).replace('T', ' ')}</small>
-                  </div>
-                )}
                 {r.confirmed.total > 0 ? (
                   <>
+                    <section className="card totals" aria-label="用量合计">
+                      <Summary data={data} days={filters.day ? [filters.day] : days}
+                        open={() => nav('events', 'included')} />
+                      {both && !tool && <Split report={r} look={look} />}
+                      {notice}
+                    </section>
                     <div className="charts">
                       <Trend
                         days={days}
@@ -674,38 +687,41 @@ function App() {
                         onPick={(n) => pick('model', n)}
                       />
                     </div>
-                    <Ranking report={r} both={both && !tool} pick={pick} />
+                    <Ranking report={r} both={both && !tool} tool={tool} pick={pick} />
                   </>
                 ) : (
-                  <section className="card empty" data-total={r.confirmed.total}>
-                    <img src="/agentdesk.png" width="88" height="88" alt="" />
-                    <h2>{!sources.length ? '尚未加载日志' : data.files ? '当前范围没有可确认的用量' : '目录中没有 JSONL 文件'}</h2>
-                    <p>{!sources.length ? '自动查找本机的 Claude Code 和 Codex 会话，或选择存放 JSONL 日志的文件夹。'
-                      : data.files ? '试试更改统计周期或筛选条件。' : '请选择包含会话日志的文件夹。'}</p>
-                    <div className="emptyActions">
-                      {!sources.length && (
-                        <button className="primary" disabled={busy} onClick={() => update('auto')}>
-                          自动识别
+                  <>
+                    <section className="card empty" data-total={r.confirmed.total}>
+                      <img src="/agentdesk.png" width="88" height="88" alt="" />
+                      <h2>{!sources.length ? '尚未加载日志' : data.files ? '当前范围没有可确认的用量' : '目录中没有 JSONL 文件'}</h2>
+                      <p>{!sources.length ? '自动查找本机的 Claude Code 和 Codex 会话，或选择存放 JSONL 日志的文件夹。'
+                        : data.files ? '试试更改统计周期或筛选条件。' : '请选择包含会话日志的文件夹。'}</p>
+                      <div className="emptyActions">
+                        {!sources.length && (
+                          <button className="primary" disabled={busy} onClick={() => update('auto')}>
+                            自动识别
+                          </button>
+                        )}
+                        {sources.length > 0 && (range !== 30 || end !== data.today) && !!data.files && (
+                          <button className="primary" onClick={() => period(30)}>查看近 30 天</button>
+                        )}
+                        {r.review > 0 && (
+                          <button className="link" onClick={() => nav('events', 'review')}>
+                            查看待核对事件
+                          </button>
+                        )}
+                        {!noSelection && (
+                          <button className="link" onClick={() => filter({})}>
+                            清空筛选
+                          </button>
+                        )}
+                        <button className="link" disabled={busy} onClick={() => update('choose')}>
+                          <Icon id="folder" />{sources.length ? '更换目录' : '选择日志目录'}
                         </button>
-                      )}
-                      {sources.length > 0 && (range !== 30 || end !== data.today) && !!data.files && (
-                        <button className="primary" onClick={() => period(30)}>查看近 30 天</button>
-                      )}
-                      {r.review > 0 && (
-                        <button className="link" onClick={() => nav('events', 'review')}>
-                          查看待核对事件
-                        </button>
-                      )}
-                      {!noSelection && (
-                        <button className="link" onClick={() => filter({})}>
-                          清空筛选
-                        </button>
-                      )}
-                      <button className="link" disabled={busy} onClick={() => update('choose')}>
-                        <Icon id="folder" />{sources.length ? '更换目录' : '选择日志目录'}
-                      </button>
-                    </div>
-                  </section>
+                      </div>
+                    </section>
+                    {notice}
+                  </>
                 )}
               </>
             )}
@@ -734,7 +750,7 @@ function App() {
                 </button>
               </div>
             )}
-            <footer>仅统计日志中可确认的 Token 用量，不代表订阅额度或实际账单。</footer>
+            <footer>仅统计日志中可确认的 Token 用量，不代表订阅额度或实际账单。{ranged && `按 UTC${data.zone} 分日。`}</footer>
           </>
         )}
         {section !== 'live' && !r && !error && !busy && <p role="status">正在加载账本…</p>}
@@ -780,4 +796,5 @@ function App() {
   );
 }
 
+void open();
 createRoot(document.getElementById('root')!).render(<App />);

@@ -1,5 +1,11 @@
-use agentdesk_ledger::{Filter, Ledger, Log, Options, Query, Report, Status, Totals, scan};
-use std::path::PathBuf;
+use agentdesk_ledger::{
+    Filter, Ledger, Log, Options, Query, Report, Status, Totals, discover, scan,
+};
+use std::{
+    cell::Cell,
+    fs,
+    path::{Path, PathBuf},
+};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -282,4 +288,31 @@ fn damaged_archive_keeps_its_readable_part_and_asks_for_review() {
     let lost = report.events.last().unwrap();
     assert_eq!((lost.rule, lost.line), ("damaged_archive", 5));
     assert_eq!((&lost.status, lost.day), (&Status::Review, None));
+}
+
+#[test]
+fn a_folder_that_is_cleaned_up_meanwhile_does_not_fail_the_scan() {
+    // The root has two folders. The third entry is in the one that is opened
+    // first, and by then the other one is listed but not opened.
+    let look = |clean_up: fn(&Path)| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        for name in ["a", "b"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("log.jsonl"), "").unwrap();
+        }
+        let seen = Cell::new(0);
+        discover(std::slice::from_ref(&root), || {
+            seen.set(seen.get() + 1);
+            if seen.get() == 3 {
+                clean_up(&root);
+            }
+            Ok(())
+        })
+    };
+    let logs = look(|root| fs::remove_dir_all(root.join("a")).unwrap()).unwrap();
+    assert_eq!(logs.len(), 1);
+    assert!(logs[0].ends_with("b/log.jsonl"));
+    // Without its root nothing is known about the logs.
+    assert!(look(|root| fs::remove_dir_all(root).unwrap()).is_err());
 }

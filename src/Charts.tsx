@@ -34,22 +34,23 @@ export function Spark({ points, peak }: { points: (number | null)[]; peak?: numb
   if (points.length < 2 || points.includes(null)) return null;
   const values = points as number[];
   const max = peak ?? Math.max(...values, 1);
-  const step = 88 / (values.length - 1);
+  // From edge to edge, so that it lines up with the text above it.
+  const step = 100 / (values.length - 1);
+  const height = (n: number) => 30 - (27 * n) / max;
   const d = values.map((n, i) => {
-    const y = 28 - (25 * n) / max;
-    if (!i) return 'M2 ' + y;
-    const mid = 2 + (i - 0.5) * step;
-    return 'C' + mid + ' ' + (28 - (25 * values[i - 1]) / max) + ' ' + mid + ' ' + y + ' ' + (2 + i * step) + ' ' + y;
+    if (!i) return 'M0 ' + height(n);
+    const mid = (i - 0.5) * step;
+    return `C${mid} ${height(values[i - 1])} ${mid} ${height(n)} ${i * step} ${height(n)}`;
   }).join(' ');
   return (
-    <svg className="spark" viewBox="0 0 92 34" preserveAspectRatio="none" aria-hidden="true">
+    <svg className="spark" viewBox="0 0 100 34" preserveAspectRatio="none" aria-hidden="true">
       <defs>
         <linearGradient id={id} x2="0" y2="1">
           <stop stopColor="currentColor" stopOpacity=".24" />
           <stop offset="1" stopColor="currentColor" stopOpacity="0" />
         </linearGradient>
       </defs>
-      <path d={d + ' V34 H2 Z'} fill={'url(#' + id + ')'} />
+      <path d={d + ' V34 H0 Z'} fill={'url(#' + id + ')'} />
       <path d={d} stroke="currentColor" strokeWidth="2" vectorEffect="non-scaling-stroke" strokeLinecap="round" fill="none" />
     </svg>
   );
@@ -61,7 +62,7 @@ export function scaleLabel(x: number) {
   return x >= 1000 ? +(x / 1000).toFixed(1) + 'k' : x;
 }
 
-/** One line or one part of the bars, with its color and the one behind its numbers. */
+/** One line or one part of the bars, with its color and the darker one of its numbers. */
 type Layer = { name: string; color: string; label: string; values: number[] };
 
 export function Trend({
@@ -82,7 +83,6 @@ export function Trend({
   const byDay = new Map(trend.map((x) => [x.day, x]));
   const entries = days.map((d) => byDay.get(d));
   const totals = entries.map((x) => x?.usage.total ?? 0);
-  const highlight = selected ? days.indexOf(selected) : totals.indexOf(Math.max(...totals));
   const apart = both && !tool;
   // As everywhere, a tool keeps its color. With only one connected there is nothing to tell apart.
   const label = (of: Tool) => `--${of}-${dark ? 0 : 1}`;
@@ -105,19 +105,28 @@ export function Trend({
     const text = color('--fd-text-2');
     const paper = color('--fd-surface');
     const dense = days.length > 10;
-    // A number goes above its point. The lower line has less room for one: below if the upper line is close,
-    // and nowhere if the axis is as well, or if the days are so close that it would cover the lines.
-    const upper = [...layers].sort((a, b) => b.values[highlight] - a.values[highlight])[0];
-    const close = Math.max(...layers.flatMap((l) => l.values)) / 3;
+    // Each line has a number at its highest day, where nothing of it is above, or at the day that was chosen.
+    // Close to the other line there is no room above, only below, and nowhere if the axis is close as well.
+    const marked = (layer: Layer) => selected ? days.indexOf(selected) : layer.values.indexOf(Math.max(...layer.values));
+    const close = Math.max(...layers.flatMap((l) => l.values)) / 5;
     const side = (layer: Layer) => {
-      const value = layer.values[highlight];
-      if (layer === upper) return 'top';
-      if (dense || !value) return undefined;
-      if (upper.values[highlight] - value > close) return 'top';
-      return value > close ? 'bottom' : undefined;
+      const at = marked(layer);
+      const value = layer.values[at];
+      // Two highest days can be next to each other. The higher number stays.
+      const covered = layers.some((other) => {
+        const there = marked(other);
+        const more = other.values[there] - value;
+        return there !== at && Math.abs(there - at) < days.length / 5
+          && more < close && (more > 0 || (!more && there < at));
+      });
+      if (!value || covered) return undefined;
+      const above = layers.map((l) => l.values[at] - value).filter((gap) => gap > 0);
+      if (above.every((gap) => gap > close)) return 'top';
+      return !dense && value > close ? 'bottom' : undefined;
     };
     const series = layers.map((layer, i) => {
       const ink = color(layer.color);
+      const highlight = marked(layer);
       return line ? {
         type: 'line',
         silent: true,
@@ -141,8 +150,9 @@ export function Trend({
           label: {
             show: j === highlight && !!side(layer),
             formatter: num(value),
-            position: side(layer), distance: 8, color: paper, backgroundColor: color(layer.label),
-            padding: [5, 8], borderRadius: 6, fontSize: 13, fontWeight: 600,
+            position: side(layer), distance: 9, color: color(layer.label), fontSize: 13, fontWeight: 600,
+            // The color of the card around it keeps it readable where a line runs behind it.
+            textBorderColor: paper, textBorderWidth: 4,
             align: (j + .5) / days.length < .2 ? 'left' : (j + .5) / days.length > .8 ? 'right' : 'center',
           },
         })),
@@ -170,12 +180,12 @@ export function Trend({
         type: 'category', boundaryGap: true,
         data: days.map((d) => d.slice(5).replace('-', '/')),
         axisTick: { show: false }, axisLine: { show: false },
-        axisLabel: { color: text, fontSize: 12, margin: 14, interval: dense ? 4 : 0, hideOverlap: true },
+        axisLabel: { color: text, fontSize: 13, margin: 14, interval: dense ? 4 : 0, hideOverlap: true },
       },
       yAxis: {
         type: 'value', splitNumber: 4, minInterval: 1,
-        axisLabel: { color: text, fontSize: 12, formatter: scaleLabel },
-        splitLine: { lineStyle: { color: color('--line'), type: 'dashed' } },
+        axisLabel: { color: text, fontSize: 13, formatter: scaleLabel },
+        splitLine: { lineStyle: { color: color('--line'), opacity: 0.6 } },
       },
       series,
     });

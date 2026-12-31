@@ -5,7 +5,7 @@ use crate::{open_source, registry::Registry};
 use agentdesk_ledger::{
     Tool, discover,
     live::{Live, Past, Session, Task, needed, past, stamp, summarize},
-    quota::{Quota, Shown},
+    quota::{Quota, Shown, claude::Answers},
 };
 use chrono::{DateTime, Local};
 use serde::Serialize;
@@ -130,6 +130,14 @@ impl Monitor {
     pub fn with_plan(self, plan: Plan) -> Self {
         let plan = Some(plan);
         Self { plan, ..self }
+    }
+
+    /// Take in answers that a later scan has found. Nothing is read again, so
+    /// nothing becomes news.
+    pub fn learn(&mut self, answers: Answers) {
+        if let Some(plan) = &mut self.plan {
+            plan.add(answers);
+        }
     }
 
     pub fn tool(&self) -> Tool {

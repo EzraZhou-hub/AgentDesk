@@ -2,7 +2,7 @@ use agentdesk_ledger::{Ledger, Query, Tool};
 use agentdesk_scanner::{Cancel, Mode, Outcome, Progress, Request, clear_cache, recognize};
 use rusqlite::Connection;
 use std::{
-    fs,
+    fs::{self, FileTimes, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
     sync::{
@@ -10,6 +10,7 @@ use std::{
         mpsc,
     },
     thread,
+    time::{Duration, SystemTime},
 };
 use tempfile::TempDir;
 
@@ -419,6 +420,135 @@ fn archives_are_reused_until_their_bytes_change() {
     let changed = c.verify();
     assert_eq!(changed.info.counts.full, 1);
     assert_eq!(result(&changed.ledger)["confirmed"]["total"], 202);
+}
+
+/// Give a file another time, or its old one after a change.
+fn touch(path: &Path, time: SystemTime) {
+    let file = OpenOptions::new().write(true).open(path).unwrap();
+    file.set_times(FileTimes::new().set_modified(time)).unwrap();
+}
+
+/// What the cache holds of the only log.
+fn snapshot(c: &Case) -> serde_json::Value {
+    let db = Connection::open(c.db()).unwrap();
+    let row: Vec<u8> = db
+        .query_row("SELECT snapshot FROM files", [], |r| r.get(0))
+        .unwrap();
+    serde_json::from_slice(&row).unwrap()
+}
+
+#[test]
+fn an_untouched_log_is_not_read_again() {
+    // Stored as they are, so both archives have the same length.
+    let store = |bytes: &[u8]| {
+        let mut out = zstd::Encoder::new(Vec::new(), 1).unwrap();
+        out.write_all(bytes).unwrap();
+        out.finish().unwrap()
+    };
+    let before = fixture("append/old.jsonl");
+    let after = String::from_utf8(before.clone()).unwrap();
+    let after = after.replace("model-x", "model-m").into_bytes();
+    assert_ne!(before, after);
+    for archive in [false, true] {
+        let c = Case::new();
+        let path = if archive { c.archive() } else { c.file() };
+        let [before, after] = [&before, &after].map(|bytes| match archive {
+            true => store(bytes),
+            false => bytes.clone(),
+        });
+        assert_eq!(before.len(), after.len());
+        fs::write(&path, &before).unwrap();
+        let first = c.verify();
+        let time = fs::metadata(&path).unwrap().modified().unwrap();
+        // Nobody can tell from outside, so whatever is noticed was read.
+        fs::write(&path, &after).unwrap();
+        touch(&path, time);
+        let again = c.scan(Mode::Refresh);
+        assert_eq!(again.info.counts.unchanged, 1);
+        assert_eq!(result(&again.ledger), result(&first.ledger));
+        let rebuilt = c.scan(Mode::Rebuild);
+        assert_eq!(rebuilt.info.counts.full, 1);
+        assert_ne!(result(&rebuilt.ledger), result(&first.ledger));
+        assert_eq!(c.verify().info.counts.unchanged, 1);
+        // With a time of its own the change is found.
+        fs::write(&path, &before).unwrap();
+        touch(&path, time + Duration::from_secs(5));
+        assert_eq!(c.verify().info.counts.full, 1);
+    }
+}
+
+#[test]
+fn a_log_with_a_new_time_is_verified_once() {
+    for archive in [false, true] {
+        let c = Case::new();
+        let bytes = fixture("append/old.jsonl");
+        let (path, bytes) = match archive {
+            true => (c.archive(), pack(&bytes)),
+            false => (c.file(), bytes),
+        };
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(c.verify().info.counts.full, 1);
+        let old = snapshot(&c);
+        touch(&path, SystemTime::now() + Duration::from_secs(5));
+        assert_eq!(c.verify().info.counts.unchanged, 1);
+        // Otherwise every later scan would have to read it again.
+        let new = snapshot(&c);
+        assert_ne!(old["version"], new["version"]);
+        assert_eq!(old["observations"], new["observations"]);
+        assert_eq!(c.verify().info.counts.unchanged, 1);
+        assert_eq!(snapshot(&c), new);
+    }
+}
+
+#[test]
+fn a_log_with_an_odd_time_is_still_counted() {
+    // Some tools leave a time from before 1970 when they unpack or copy.
+    let odd = SystemTime::UNIX_EPOCH - Duration::from_secs(3600);
+    for tool in [Tool::Codex, Tool::Claude] {
+        let c = Case::new();
+        let name = match tool {
+            Tool::Codex => "append/old.jsonl",
+            Tool::Claude => CLAUDE,
+        };
+        fs::write(c.file(), fixture(name)).unwrap();
+        touch(&c.file(), odd);
+        let scan = || {
+            let mut request = c.request(Mode::Refresh);
+            request.tool = tool;
+            let out = request.run(&Cancel::default(), |_| {}).unwrap();
+            (result(&out.ledger), out.info.counts)
+        };
+        let (first, counts) = scan();
+        assert!(first["confirmed"]["total"].as_u64().unwrap() > 0);
+        assert_eq!(counts.full, 1);
+        assert_eq!(scan().0, first);
+    }
+}
+
+#[test]
+fn a_cache_without_file_times_stays_good() {
+    for archive in [false, true] {
+        let c = Case::new();
+        let bytes = fixture("append/old.jsonl");
+        let (path, bytes) = match archive {
+            true => (c.archive(), pack(&bytes)),
+            false => (c.file(), bytes),
+        };
+        fs::write(path, bytes).unwrap();
+        assert_eq!(c.verify().info.counts.full, 1);
+        let whole = snapshot(&c);
+        let mut old = whole.clone();
+        assert!(old.as_object_mut().unwrap().remove("version").is_some());
+        let db = Connection::open(c.db()).unwrap();
+        db.execute(
+            "UPDATE files SET snapshot=?1",
+            [old.to_string().into_bytes()],
+        )
+        .unwrap();
+        drop(db);
+        assert_eq!(c.verify().info.counts.unchanged, 1);
+        assert_eq!(snapshot(&c), whole);
+    }
 }
 
 #[test]

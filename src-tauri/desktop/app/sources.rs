@@ -166,6 +166,15 @@ pub fn change(
             sources.sort_by_key(|s| s.tool);
             return Ok((Some(sources), None));
         }
+        // Whatever cannot be recalled is up to the scan, which comes next.
+        "recall" => {
+            let folders = find().into_iter();
+            let last = folders.filter_map(|(tool, root)| {
+                scan(tool, root.ok()?, data, Mode::Cached, cancel, &mut progress).ok()
+            });
+            let last: Sources = last.collect();
+            return Ok(((!last.is_empty()).then_some(last), None));
+        }
         "refresh" | "rebuild" if sources.is_empty() => return Ok((None, None)),
         "refresh" | "rebuild" => sources
             .iter()
@@ -439,6 +448,45 @@ mod tests {
         assert!(problem.unwrap().contains("Codex"));
         assert!(Arc::ptr_eq(&sources[0], &both[0]) && !Arc::ptr_eq(&sources[1], &both[1]));
         assert_eq!(totals(&sources), BOTH);
+    }
+
+    #[test]
+    fn the_last_result_comes_before_the_scan() {
+        let case = Case::new();
+        let none = Sources::new();
+        let recall = || case.run("recall", &none, case.both()).unwrap();
+        // Nothing was scanned yet, which is no problem.
+        let (sources, problem) = recall();
+        assert!(sources.is_none() && problem.is_none());
+        assert!(!case.data.join("data").exists());
+
+        // Only one of them was.
+        let codex = vec![(Tool::Codex, Ok(case.codex.clone()))];
+        case.run("startup", &none, codex).unwrap();
+        let (sources, problem) = recall();
+        assert_eq!(totals(&sources.unwrap()), [(Tool::Codex, 700)]);
+        assert_eq!(problem, None);
+
+        case.run("startup", &none, case.both()).unwrap();
+        fs::remove_file(case.codex.join("input.jsonl")).unwrap();
+        let (last, _) = recall();
+        let last = last.unwrap();
+        assert_eq!(totals(&last), BOTH);
+        assert!(last.iter().all(|s| s.cache.status == "cached"));
+        let (now, _) = case.run("startup", &last, case.both()).unwrap();
+        let now = now.unwrap();
+        assert_eq!(totals(&now), [(Tool::Codex, 0), (Tool::Claude, 550)]);
+        assert!(now.iter().all(|s| s.cache.status == "fresh"));
+
+        // A folder that is gone still has its last result.
+        fs::rename(&case.claude, case.tmp.path().join("away")).unwrap();
+        let (last, problem) = recall();
+        assert_eq!(totals(&last.unwrap())[1], BOTH[1]);
+        assert_eq!(problem, None);
+        // A cache that cannot be read is left to the scan.
+        fs::write(case.data.join("data/usage.sqlite3"), "damaged").unwrap();
+        let (sources, problem) = recall();
+        assert!(sources.is_none() && problem.is_none());
     }
 
     #[test]

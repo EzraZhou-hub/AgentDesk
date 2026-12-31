@@ -108,6 +108,8 @@ export type Connection = {
   files: number;
   scanned_at: string;
   cache: {
+    /** Just scanned, or the result of an earlier scan. */
+    status: 'fresh' | 'cached' | 'stale';
     bindings: { selected: string; resolved: string }[];
     warning: string | null;
     counts: { full: number; appended: number; unchanged: number; removed: number };
@@ -245,8 +247,22 @@ export const rules: Record<string, string> = {
   damaged_archive: '压缩包损坏或不完整',
 };
 export const num = (n?: number | null) => (n == null ? '—' : n.toLocaleString('en-US'));
+/** The size of a file, the way Windows counts it. */
+export function size(bytes: number) {
+  const units = ['B', 'KB', 'MB', 'GB'];
+  const step = Math.min(units.length - 1, Math.max(0, Math.floor(Math.log2(bytes || 1) / 10)));
+  const value = bytes / 1024 ** step;
+  return `${step && value < 10 ? value.toFixed(1) : Math.round(value)} ${units[step]}`;
+}
 export const leaf = (s: string | null) => s?.split(/[\\/]/).filter(Boolean).pop() || s || '未知';
 export const path = (s: string) => s.replace(/^\\\\\?\\/, '');
+/** The folder that something is in. */
+export const parent = (s: string) => path(s).replace(/[\\/]+[^\\/]*[\\/]*$/, '');
+/** A day in words. The year only matters if it is another one. */
+export function dayName(day: string, today: string) {
+  const [year, month, d] = day.split('-').map(Number);
+  return `${day.slice(0, 4) === today.slice(0, 4) ? '' : year + ' 年 '}${month} 月 ${d} 日`;
+}
 export const date = (d: Date) =>
   [
     d.getFullYear(),

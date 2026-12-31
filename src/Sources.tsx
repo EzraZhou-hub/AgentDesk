@@ -23,8 +23,10 @@ function Details({ connection: { tool, files, scanned_at, cache }, quotas }: {
         {[
           ['日志源', path(resolved)],
           path(resolved) !== selected && ['选择入口', selected],
-          ['扫描时间', second(scanned_at)],
-          ['最近扫描', `完整解析 ${counts.full} · 追加 ${counts.appended} · 复用 ${counts.unchanged} · 移除 ${counts.removed}`],
+          // What was only looked up has not been counted.
+          ['最近扫描', [second(scanned_at), ...(cache.status === 'fresh' ? [
+            ['完整解析', counts.full], ['追加', counts.appended], ['复用', counts.unchanged], ['移除', counts.removed],
+          ] as const : []).flatMap(([what, n]) => (n ? `${what} ${num(n)}` : []))].join(' · ')],
           ['统计口径', basis[tool]],
           quotas && ['额度来源', !quota ? origins[tool].missing : quota.file ? path(quota.file) : '会话日志里的额度记录'],
           quota && ['额度更新', `${second(quota.seen)}。${origins[tool].update}。`],
@@ -91,8 +93,7 @@ export function Sources({ connected, quotas, data, busy, autoStart, setAutoStart
       </label>
       <p>
         自动识别会查找 Claude Code 的 projects 文件夹和 Codex 的 sessions 文件夹，只读扫描。
-        Claude 的额度来自 Claude 桌面版在本机的记录，同样只读。
-        手动选择时按日志内容判断是哪一种，只替换那一种。关闭自动识别后，下次启动时可手动加载日志。
+        Claude 的额度来自 Claude 桌面版在本机的记录，同样只读。手动选择时按日志内容判断是哪一种，只替换那一种。关闭自动识别后，下次启动时可手动加载日志。
       </p>
     </section>
   );

@@ -396,7 +396,7 @@ impl Request {
             match mode {
                 ReadMode::Full => counts.full += 1,
                 ReadMode::Appended => counts.appended += 1,
-                ReadMode::Unchanged => counts.unchanged += 1,
+                ReadMode::Verified | ReadMode::Unchanged => counts.unchanged += 1,
             }
             if mode != ReadMode::Unchanged {
                 storage::save(&tx, scope, key, &id, &log)?;
