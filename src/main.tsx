@@ -276,14 +276,15 @@ function App() {
   const busy = !!pending;
   const connected = section === 'live' ? !!live.view && !live.error : sources.length > outdated.length;
   const ranged = section === 'overview' || section === 'events';
-  // The automatic update in progress, and the turns it or the last one covered.
+  // The automatic update in progress, and what had been used when the last one began.
   const quiet = useRef<Promise<void>>(Promise.resolve());
-  const covered = useRef({ turns: 0, at: 0 });
-  const turns = live.view?.finished ?? 0;
+  const covered = useRef({ used: '', at: 0 });
+  // Changes with every call. A turn can take hours, so its end is too late.
+  const used = live.view ? `${live.view.today.total} ${live.view.finished}` : '';
   useEffect(() => {
-    if (section === 'live' || busy || turns === covered.current.turns) return;
+    if (section === 'live' || busy || !used || used === covered.current.used) return;
     const timer = setTimeout(() => {
-      covered.current = { turns, at: Date.now() };
+      covered.current = { used, at: Date.now() };
       quiet.current = quiet.current
         .then(() => invoke<Update>('update_source', { action: 'refresh', progress: new Channel() }))
         .then(([changed, problem]) => {
@@ -293,7 +294,7 @@ function App() {
         .catch((e) => setError(String(e)));
     }, Math.max(0, covered.current.at + 15000 - Date.now()));
     return () => clearTimeout(timer);
-  }, [section, busy, turns]);
+  }, [section, busy, used]);
   const settled = !!data && !busy && (live.view !== undefined || !!live.error || !sources.length);
   useEffect(() => {
     if (settled) loaded();

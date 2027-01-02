@@ -471,13 +471,20 @@ try:
             shows("可能已中断 · 20 分钟没有新记录")
             # The minute can change here, so the last column may be a newer one.
             page.locator(".minutes [tabindex]", has=page.get_by_text("gpt-live")).last.focus()
-            assert "gpt-live" in page.locator(".minutes [tabindex]:focus .tip").inner_text()
+            tip = page.locator(".minutes [tabindex]:focus .tip")
+            assert "gpt-live" in tip.inner_text()
+            # A short model and its count should fit on one line even above a narrow bar.
+            assert tip.locator("div", has_text="gpt-live").evaluate(
+                "row => row.offsetHeight <= Math.ceil(parseFloat(getComputedStyle(row).lineHeight))"
+            )
             if "--screenshots" in sys.argv:
                 page.screenshot(path=shots/"live.png", full_page=True)
-            # The overview follows once a turn ends. Only the second call has a baseline.
-            overview(700)
+            # The overview follows each call while the turn still runs. The first one has no baseline.
+            overview(740)
+            main.call(30)
+            # It scans no more than every 15 seconds.
+            page.wait_for_selector('[data-total="770"]', state="attached", timeout=20000)
             main.end()
-            wait('[data-total="740"]')
             assert not page.locator(".banner").count()
             click('nav [title="实时监测"]')
             shows("刚刚结束")

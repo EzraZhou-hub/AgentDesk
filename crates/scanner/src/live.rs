@@ -36,7 +36,7 @@ const INDEX: u64 = 16 * 1024 * 1024;
 pub struct View {
     /// The tools that are watched.
     pub tools: Vec<Tool>,
-    /// Turns that ended while watching. A change means the ledger is behind.
+    /// Turns that ended while watching.
     pub finished: u64,
     /// Logs that could not be read at the last look.
     pub unreadable: usize,

@@ -1006,7 +1006,13 @@ footer { margin: 16px 0 0; text-align: center; }
   background: color-mix(in srgb, var(--chart) 8%, transparent);
 }
 .minutes > div > div:not(:hover, :focus-visible) .tip { display: none; }
-.minutes .tip { top: 0; max-width: min(280px, 34vw); overflow-wrap: anywhere; white-space: normal; }
+.minutes .tip {
+  top: 0;
+  width: max-content;
+  max-width: min(280px, 34vw);
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
 .quota .tip { top: calc(100% + 8px); left: 0; max-width: 100%; white-space: normal; }
 .tip[data-side='right'] { left: calc(100% + 6px); }
 .tip[data-side='left'] { right: calc(100% + 6px); }
