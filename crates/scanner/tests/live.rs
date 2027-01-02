@@ -142,6 +142,28 @@ fn an_unfinished_row_waits_and_counts_once() {
     }
 }
 
+/// RUSTSEC-2026-0650. Needs the features of the desktop program, so it only
+/// says something with `--workspace --all-features`.
+#[test]
+fn a_row_that_hides_its_depth_does_not_end_the_program() {
+    let mut case = Case::new();
+    let now = noon();
+    let mut log = Codex::create(&case.root, "a.jsonl", now);
+    log.start("t1", "gpt-x");
+    log.call(100);
+    let mut deep = "1".to_string();
+    for _ in 0..400 {
+        let text = format!("{}{deep}{}", "[".repeat(120), "]".repeat(120));
+        let text = text.replace('\\', r"\u005c").replace('"', r"\u0022");
+        deep = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+    let time = now.to_rfc3339();
+    let row = format!(r#"{{"timestamp":"{time}","type":"response_item","payload":{deep}}}"#);
+    writeln!(log.file, "{row}").unwrap();
+    log.call(40);
+    assert_eq!(case.look(now).live.today.total, 140);
+}
+
 #[test]
 fn old_sessions_stay_unread_until_resumed() {
     let mut case = Case::new();

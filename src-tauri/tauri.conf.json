@@ -1,6 +1,6 @@
 {
   "productName": "AgentDesk",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "identifier": "dev.agentdesk.probe",
   "build": { "frontendDist": "probe" },
   "app": {
